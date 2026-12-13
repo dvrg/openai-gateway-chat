@@ -2,7 +2,7 @@
   "name": "openai-gateway-chat",
   "displayName": "AI Gateway Chat (OpenAI-Compatible)",
   "description": "Private OpenAI-compatible AI gateway chat sidebar and code actions for Antigravity IDE / VS Code (CPAMP, CLIProxyAPI, Ollama, LiteLLM, vLLM, OpenRouter, etc.).",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "publisher": "dvrg",
   "icon": "media/icon.png",
   "galleryBanner": {
