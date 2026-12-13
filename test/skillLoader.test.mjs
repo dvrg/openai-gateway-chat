@@ -45,6 +45,24 @@ Body`;
   const fallback = parseSkillFrontmatter(noFrontmatter, 'custom-dir');
   assert.equal(fallback.name, 'custom-dir');
   assert.equal(fallback.description, 'Do useful things cleanly.');
+
+  const trailingWhitespace = `---   \t\r\nname: ws-skill\r\ndescription: Works with spaces\r\n---  \t\r\n\r\n# Heading\r\nBody line.`;
+  const parsedWs = parseSkillFrontmatter(trailingWhitespace, 'fallback');
+  assert.equal(parsedWs.name, 'ws-skill');
+  assert.equal(parsedWs.description, 'Works with spaces');
+  assert.match(parsedWs.body, /^# Heading/);
+
+  const emptyFrontmatterOnly = `---\n---`;
+  const parsedEmptyOnly = parseSkillFrontmatter(emptyFrontmatterOnly, 'empty-skill');
+  assert.equal(parsedEmptyOnly.name, 'empty-skill');
+  assert.equal(parsedEmptyOnly.description, '');
+  assert.equal(parsedEmptyOnly.body, '');
+
+  const emptyFrontmatterWithRuleInBody = `---  \n---\t\n# Empty FM\n\nActual description.\n\n---\nMore text`;
+  const parsedEmptyWithBody = parseSkillFrontmatter(emptyFrontmatterWithRuleInBody, 'empty-skill');
+  assert.equal(parsedEmptyWithBody.name, 'empty-skill');
+  assert.equal(parsedEmptyWithBody.description, 'Actual description.');
+  assert.equal(parsedEmptyWithBody.body, '# Empty FM\n\nActual description.\n\n---\nMore text');
 });
 
 test('expandHome resolves ~ and ~/ paths', () => {

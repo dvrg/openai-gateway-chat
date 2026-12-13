@@ -39,7 +39,10 @@ export function parseSkillFrontmatter(
   fallbackName: string
 ): ParsedSkillFrontmatter {
   const clean = markdown.replace(/^\uFEFF/, '');
-  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n([\s\S]*))?$/.exec(clean);
+  const match =
+    /^---[ \t]*\r?\n(?:---[ \t]*(?:\r?\n([\s\S]*))?|([\s\S]*?)\r?\n---[ \t]*(?:\r?\n([\s\S]*))?)$/.exec(
+      clean
+    );
 
   if (!match) {
     const body = clean.trim();
@@ -50,8 +53,9 @@ export function parseSkillFrontmatter(
     };
   }
 
-  const yamlLines = match[1].split(/\r?\n/);
-  const body = (match[2] ?? '').trim();
+  const yamlText = match[2] ?? '';
+  const yamlLines = yamlText ? yamlText.split(/\r?\n/) : [];
+  const body = (match[1] ?? match[3] ?? '').trim();
   const fields: Record<string, string> = {};
 
   for (let i = 0; i < yamlLines.length; i += 1) {
