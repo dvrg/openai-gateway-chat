@@ -66,23 +66,45 @@ function orderedCandidateUrls(
   ];
 }
 
+const DEFAULT_FETCH_MODELS_TIMEOUT_MS = 15_000;
+
+function setHeaderCaseInsensitive(
+  headers: Record<string, string>,
+  lowerKeyMap: Map<string, string>,
+  rawKey: string,
+  value: string
+): void {
+  const trimmedKey = rawKey.trim();
+  if (!trimmedKey) {
+    return;
+  }
+  const lower = trimmedKey.toLowerCase();
+  const existingKey = lowerKeyMap.get(lower);
+  if (existingKey && existingKey !== trimmedKey) {
+    delete headers[existingKey];
+  }
+  headers[trimmedKey] = value;
+  lowerKeyMap.set(lower, trimmedKey);
+}
+
 export function buildHeaders(
   apiKey: string,
   extraHeaders?: Record<string, string>
 ): Record<string, string> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json'
-  };
+  const headers: Record<string, string> = {};
+  const lowerKeyMap = new Map<string, string>();
+
+  setHeaderCaseInsensitive(headers, lowerKeyMap, 'Content-Type', 'application/json');
 
   const trimmedKey = apiKey.trim();
   if (trimmedKey) {
-    headers['Authorization'] = `Bearer ${trimmedKey}`;
+    setHeaderCaseInsensitive(headers, lowerKeyMap, 'Authorization', `Bearer ${trimmedKey}`);
   }
 
   if (extraHeaders) {
     for (const [key, value] of Object.entries(extraHeaders)) {
-      if (key.trim() && typeof value === 'string') {
-        headers[key.trim()] = value;
+      if (typeof value === 'string') {
+        setHeaderCaseInsensitive(headers, lowerKeyMap, key, value);
       }
     }
   }
@@ -142,19 +164,27 @@ export interface FetchModelsOptions {
   apiKey: string;
   extraHeaders?: Record<string, string>;
   signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 export async function fetchModels(
   options: FetchModelsOptions
 ): Promise<{ models: GatewayModel[]; resolvedUrl: string }> {
   const headers = buildHeaders(options.apiKey, options.extraHeaders);
+  const timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_MODELS_TIMEOUT_MS;
+  let signal = options.signal;
+  if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
+  }
+
   const { response, resolvedUrl } = await fetchWithPrefixFallback(
     options.baseUrl,
     'models',
     {
       method: 'GET',
       headers,
-      signal: options.signal
+      signal
     }
   );
 
@@ -201,12 +231,49 @@ function extractModelEntries(payload: unknown): unknown[] {
   return [];
 }
 
+interface InternalToolCallDelta extends ToolCallDelta {
+  explicitIndex: boolean;
+}
+
+interface ParsedSseInternalResult {
+  contentDeltas: string[];
+  reasoningDeltas: string[];
+  toolCallDeltas: InternalToolCallDelta[];
+  errors: string[];
+  sawDataFrame: boolean;
+  remainingBuffer: string;
+  done: boolean;
+}
+
 export interface ParsedSseResult {
   contentDeltas: string[];
   reasoningDeltas: string[];
   toolCallDeltas: ToolCallDelta[];
+  errors: string[];
   remainingBuffer: string;
   done: boolean;
+}
+
+function extractErrorMessage(errorValue: unknown): string | null {
+  if (errorValue === undefined || errorValue === null || errorValue === false) {
+    return null;
+  }
+  if (typeof errorValue === 'string') {
+    const trimmed = errorValue.trim();
+    return trimmed || null;
+  }
+  if (typeof errorValue === 'object') {
+    const errObj = errorValue as Record<string, unknown>;
+    if (typeof errObj.message === 'string' && errObj.message.trim()) {
+      return errObj.message.trim();
+    }
+    try {
+      return JSON.stringify(errorValue);
+    } catch {
+      return String(errorValue);
+    }
+  }
+  return String(errorValue);
 }
 
 function extractTextFromChoicePart(part: unknown): string {
@@ -232,22 +299,21 @@ function extractTextFromChoicePart(part: unknown): string {
   return '';
 }
 
-function extractToolCallDeltas(rawToolCalls: unknown): ToolCallDelta[] {
+function extractToolCallDeltas(rawToolCalls: unknown): InternalToolCallDelta[] {
   if (!Array.isArray(rawToolCalls)) {
     return [];
   }
 
-  const deltas: ToolCallDelta[] = [];
+  const deltas: InternalToolCallDelta[] = [];
   for (let fallbackIndex = 0; fallbackIndex < rawToolCalls.length; fallbackIndex += 1) {
     const raw = rawToolCalls[fallbackIndex];
     if (!raw || typeof raw !== 'object') {
       continue;
     }
     const item = raw as Record<string, unknown>;
-    const index =
-      typeof item.index === 'number' && Number.isInteger(item.index) && item.index >= 0
-        ? item.index
-        : fallbackIndex;
+    const explicitIndex =
+      typeof item.index === 'number' && Number.isInteger(item.index) && item.index >= 0;
+    const index = explicitIndex ? (item.index as number) : fallbackIndex;
     const id = typeof item.id === 'string' && item.id ? item.id : undefined;
     const fn =
       item.function && typeof item.function === 'object'
@@ -256,19 +322,21 @@ function extractToolCallDeltas(rawToolCalls: unknown): ToolCallDelta[] {
     const name = fn && typeof fn.name === 'string' ? fn.name : undefined;
     const args = fn && typeof fn.arguments === 'string' ? fn.arguments : undefined;
 
-    deltas.push({ index, id, name, arguments: args });
+    deltas.push({ index, explicitIndex, id, name, arguments: args });
   }
   return deltas;
 }
 
-export function parseSseLines(chunkText: string, buffer: string): ParsedSseResult {
+function parseSseLinesInternal(chunkText: string, buffer: string): ParsedSseInternalResult {
   const combined = buffer + chunkText;
   const lines = combined.split(/\r?\n/);
   const remainingBuffer = lines.pop() ?? '';
 
   const contentDeltas: string[] = [];
   const reasoningDeltas: string[] = [];
-  const toolCallDeltas: ToolCallDelta[] = [];
+  const toolCallDeltas: InternalToolCallDelta[] = [];
+  const errors: string[] = [];
+  let sawDataFrame = false;
   let done = false;
 
   for (const rawLine of lines) {
@@ -284,6 +352,7 @@ export function parseSseLines(chunkText: string, buffer: string): ParsedSseResul
     if (!data) {
       continue;
     }
+    sawDataFrame = true;
     if (data === '[DONE]') {
       done = true;
       break;
@@ -300,6 +369,12 @@ export function parseSseLines(chunkText: string, buffer: string): ParsedSseResul
       continue;
     }
     const obj = parsed as Record<string, unknown>;
+    const errorMsg = extractErrorMessage(obj.error);
+    if (errorMsg) {
+      errors.push(errorMsg);
+      continue;
+    }
+
     const choices = Array.isArray(obj.choices) ? obj.choices : [];
     const firstChoice = choices[0];
     if (!firstChoice || typeof firstChoice !== 'object') {
@@ -353,35 +428,143 @@ export function parseSseLines(chunkText: string, buffer: string): ParsedSseResul
     }
   }
 
-  return { contentDeltas, reasoningDeltas, toolCallDeltas, remainingBuffer, done };
+  return {
+    contentDeltas,
+    reasoningDeltas,
+    toolCallDeltas,
+    errors,
+    sawDataFrame,
+    remainingBuffer,
+    done
+  };
+}
+
+export function parseSseLines(chunkText: string, buffer: string): ParsedSseResult {
+  const internal = parseSseLinesInternal(chunkText, buffer);
+  const idToFallback = new Map<string, number>();
+  let nextFallback = 0;
+
+  const toolCallDeltas: ToolCallDelta[] = internal.toolCallDeltas.map((delta) => {
+    let resolvedIndex = delta.index;
+    if (delta.explicitIndex) {
+      if (delta.id) {
+        idToFallback.set(delta.id, delta.index);
+      }
+      nextFallback = Math.max(nextFallback, delta.index + 1);
+    } else if (delta.id) {
+      const mapped = idToFallback.get(delta.id);
+      if (mapped !== undefined) {
+        resolvedIndex = mapped;
+      } else {
+        resolvedIndex = nextFallback;
+        nextFallback += 1;
+        idToFallback.set(delta.id, resolvedIndex);
+      }
+    } else {
+      resolvedIndex = Math.max(nextFallback - 1, delta.index);
+    }
+    return {
+      index: resolvedIndex,
+      id: delta.id,
+      name: delta.name,
+      arguments: delta.arguments
+    };
+  });
+
+  return {
+    contentDeltas: internal.contentDeltas,
+    reasoningDeltas: internal.reasoningDeltas,
+    toolCallDeltas,
+    errors: internal.errors,
+    remainingBuffer: internal.remainingBuffer,
+    done: internal.done
+  };
+}
+
+interface ToolCallAccumulator {
+  calls: Map<number, ToolCall>;
+  idToIndex: Map<string, number>;
+  nextIndex: number;
+  lastIndex: number | undefined;
+}
+
+function createToolCallAccumulator(): ToolCallAccumulator {
+  return {
+    calls: new Map<number, ToolCall>(),
+    idToIndex: new Map<string, number>(),
+    nextIndex: 0,
+    lastIndex: undefined
+  };
+}
+
+function resolveToolCallIndex(
+  acc: ToolCallAccumulator,
+  delta: InternalToolCallDelta
+): number {
+  if (delta.explicitIndex) {
+    if (delta.id) {
+      acc.idToIndex.set(delta.id, delta.index);
+    }
+    acc.nextIndex = Math.max(acc.nextIndex, delta.index + 1);
+    acc.lastIndex = delta.index;
+    return delta.index;
+  }
+
+  if (delta.id) {
+    const existingIndex = acc.idToIndex.get(delta.id);
+    if (existingIndex !== undefined) {
+      acc.lastIndex = existingIndex;
+      return existingIndex;
+    }
+    const assigned = acc.nextIndex;
+    acc.nextIndex += 1;
+    acc.idToIndex.set(delta.id, assigned);
+    acc.lastIndex = assigned;
+    return assigned;
+  }
+
+  if (acc.lastIndex !== undefined && delta.index === 0) {
+    return acc.lastIndex;
+  }
+
+  const fallback = Math.max(acc.nextIndex, delta.index);
+  acc.nextIndex = fallback + 1;
+  acc.lastIndex = fallback;
+  return fallback;
 }
 
 function mergeToolCallDeltas(
-  accumulator: Map<number, ToolCall>,
-  deltas: ToolCallDelta[]
+  acc: ToolCallAccumulator,
+  deltas: InternalToolCallDelta[]
 ): void {
   for (const delta of deltas) {
-    let existing = accumulator.get(delta.index);
+    const targetIndex = resolveToolCallIndex(acc, delta);
+    let existing = acc.calls.get(targetIndex);
     if (!existing) {
       existing = {
-        id: delta.id || `call_${delta.index}_${Date.now()}`,
+        id: delta.id || `call_${targetIndex}_${Date.now()}`,
         type: 'function',
         function: {
           name: '',
           arguments: ''
         }
       };
-      accumulator.set(delta.index, existing);
+      acc.calls.set(targetIndex, existing);
     } else if (delta.id && !existing.id.startsWith('call_')) {
       existing.id = delta.id;
-    } else if (delta.id && existing.id.startsWith(`call_${delta.index}_`)) {
+    } else if (delta.id && existing.id.startsWith(`call_${targetIndex}_`)) {
       existing.id = delta.id;
     }
 
     if (delta.name) {
       if (!existing.function.name) {
         existing.function.name = delta.name;
-      } else if (delta.name !== existing.function.name) {
+      } else if (
+        existing.function.arguments.length > 0 &&
+        delta.name === existing.function.name
+      ) {
+        // Repeated full name on an argument continuation chunk: ignore.
+      } else {
         existing.function.name += delta.name;
       }
     }
@@ -392,8 +575,8 @@ function mergeToolCallDeltas(
   }
 }
 
-function finalizeToolCalls(accumulator: Map<number, ToolCall>): ToolCall[] {
-  return [...accumulator.entries()]
+function finalizeToolCalls(acc: ToolCallAccumulator): ToolCall[] {
+  return [...acc.calls.entries()]
     .sort((a, b) => a[0] - b[0])
     .map(([, call]) => call)
     .filter((call) => call.function.name.trim().length > 0);
@@ -460,13 +643,34 @@ export async function streamChatCompletion(
   );
 
   const contentType = (response.headers.get('content-type') || '').toLowerCase();
-  const toolCallsAcc = new Map<number, ToolCall>();
+  const isJson =
+    contentType.includes('application/json') ||
+    /\bapplication\/[a-z0-9.+-]+\+json\b/.test(contentType);
+  const isSse = contentType.includes('text/event-stream');
+
+  if (contentType && !isJson && !isSse) {
+    const excerpt = await readErrorExcerpt(response);
+    throw new Error(
+      `Gateway returned unexpected Content-Type "${contentType}" instead of SSE or JSON: ${excerpt}`
+    );
+  }
+
+  const toolCallsAcc = createToolCallAccumulator();
   let fullContent = '';
   let fullReasoning = '';
 
-  if (contentType.includes('application/json')) {
-    const json = (await response.json()) as Record<string, unknown>;
-    const choices = Array.isArray(json.choices) ? json.choices : [];
+  if (isJson) {
+    const json = (await response.json()) as unknown;
+    if (!json || typeof json !== 'object') {
+      throw new Error('Gateway returned JSON without choices[0].message.content.');
+    }
+    const record = json as Record<string, unknown>;
+    const errorMsg = extractErrorMessage(record.error);
+    if (errorMsg) {
+      throw new Error(errorMsg);
+    }
+
+    const choices = Array.isArray(record.choices) ? record.choices : [];
     const first = choices[0] as Record<string, unknown> | undefined;
     const message =
       first?.message && typeof first.message === 'object'
@@ -511,8 +715,13 @@ export async function streamChatCompletion(
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
+  let sawDataFrame = false;
+  let rawTextSample = '';
 
-  const emitParsed = (parsed: ParsedSseResult): boolean => {
+  const emitParsed = (parsed: ParsedSseInternalResult): boolean => {
+    if (parsed.sawDataFrame) {
+      sawDataFrame = true;
+    }
     for (const r of parsed.reasoningDeltas) {
       fullReasoning += r;
       options.onReasoning?.(r);
@@ -523,6 +732,9 @@ export async function streamChatCompletion(
     }
     if (parsed.toolCallDeltas.length > 0) {
       mergeToolCallDeltas(toolCallsAcc, parsed.toolCallDeltas);
+    }
+    if (parsed.errors.length > 0) {
+      throw new Error(parsed.errors.join('; '));
     }
     buffer = parsed.remainingBuffer;
     return parsed.done;
@@ -535,7 +747,10 @@ export async function streamChatCompletion(
         break;
       }
       const chunkText = decoder.decode(value, { stream: true });
-      const finished = emitParsed(parseSseLines(chunkText, buffer));
+      if (!contentType && rawTextSample.length < 500) {
+        rawTextSample += chunkText.slice(0, 500 - rawTextSample.length);
+      }
+      const finished = emitParsed(parseSseLinesInternal(chunkText, buffer));
       if (finished) {
         await reader.cancel().catch(() => {});
         return {
@@ -547,15 +762,30 @@ export async function streamChatCompletion(
     }
 
     const trailing = decoder.decode();
+    if (!contentType && trailing && rawTextSample.length < 500) {
+      rawTextSample += trailing.slice(0, 500 - rawTextSample.length);
+    }
     if (trailing || buffer.trim()) {
-      emitParsed(parseSseLines(`${trailing}\n`, buffer));
+      emitParsed(parseSseLinesInternal(`${trailing}\n`, buffer));
+    }
+
+    const toolCalls = finalizeToolCalls(toolCallsAcc);
+    if (!contentType && !sawDataFrame && !fullContent && !fullReasoning && toolCalls.length === 0) {
+      const compact = rawTextSample.trim().replace(/\s+/g, ' ');
+      if (compact) {
+        const excerpt = compact.length > 400 ? `${compact.slice(0, 400)}…` : compact;
+        throw new Error(`Gateway returned non-SSE response without Content-Type: ${excerpt}`);
+      }
     }
 
     return {
       content: fullContent,
       reasoning: fullReasoning,
-      toolCalls: finalizeToolCalls(toolCallsAcc)
+      toolCalls
     };
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
   } finally {
     reader.releaseLock();
   }
