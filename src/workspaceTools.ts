@@ -1,21 +1,26 @@
 import { spawn } from 'node:child_process';
 import * as crypto from 'node:crypto';
 import * as path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import * as vscode from 'vscode';
 import type { ToolDefinition, ToolPreviewBlock } from './types.js';
 import {
   applyTextEdit,
   detectLanguageFromPath,
   guessFilenameFromLanguage,
-  resolvePathInsideRoots,
+  resolveRealPathInsideRoots,
   truncatePreviewCode
 } from './workspaceHelpers.js';
 
 const PREVIEW_SCHEME = 'ai-gateway-preview';
 const DEFAULT_EXCLUDE_GLOB = '{**/node_modules/**,**/.git/**,**/dist/**,**/build/**,**/.next/**}';
 const MAX_READ_CHARS = 32_000;
+const MAX_READ_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_DIFF_PREVIEW_ENTRIES = 50;
 const MAX_COMMAND_OUTPUT_CHARS = 16_000;
 const DEFAULT_COMMAND_TIMEOUT_SECONDS = 120;
+const SIGKILL_ESCALATION_MS = 500;
+const FORCE_SETTLE_GRACE_MS = 50;
 
 export class DiffPreviewProvider implements vscode.TextDocumentContentProvider {
   public static readonly scheme = PREVIEW_SCHEME;
@@ -32,7 +37,17 @@ export class DiffPreviewProvider implements vscode.TextDocumentContentProvider {
     const id = crypto.randomUUID();
     const safePath = labelPath.replace(/^\/+/, '');
     const uri = vscode.Uri.parse(`${PREVIEW_SCHEME}:/${id}/${encodeURIComponent(safePath)}`);
-    this.contents.set(uri.toString(), content);
+    const key = uri.toString();
+    if (!this.contents.has(key)) {
+      while (this.contents.size >= MAX_DIFF_PREVIEW_ENTRIES) {
+        const oldestKey = this.contents.keys().next().value;
+        if (oldestKey === undefined) {
+          break;
+        }
+        this.contents.delete(oldestKey);
+      }
+    }
+    this.contents.set(key, content);
     this.emitter.fire(uri);
     return uri;
   }
@@ -360,7 +375,7 @@ export async function prepareToolExecution(
 
     case 'read_file': {
       const rawPath = typeof args.path === 'string' ? args.path : '';
-      const resolved = resolvePathInsideRoots(rawPath, roots);
+      const resolved = await resolveRealPathInsideRoots(rawPath, roots);
       const startLine =
         typeof args.start_line === 'number' && args.start_line >= 1
           ? Math.floor(args.start_line)
@@ -370,6 +385,12 @@ export async function prepareToolExecution(
           ? Math.floor(args.end_line)
           : undefined;
 
+      if (startLine !== undefined && endLine !== undefined && startLine > endLine) {
+        throw new Error(
+          `Invalid line range: start_line (${startLine}) cannot be greater than end_line (${endLine}).`
+        );
+      }
+
       return {
         name,
         summary: `Read ${resolved.relPath}`,
@@ -378,12 +399,43 @@ export async function prepareToolExecution(
         approvalPolicy: 'none',
         canPreviewDiff: false,
         run: async () => {
+          await resolveRealPathInsideRoots(resolved.absPath, roots);
           const uri = vscode.Uri.file(resolved.absPath);
-          const fullText = await readTextFile(uri);
+          const stat = await vscode.workspace.fs.stat(uri);
+          if (stat.size > MAX_READ_FILE_BYTES) {
+            throw new Error(
+              `File "${resolved.relPath}" is too large to read (${stat.size} bytes; max ${MAX_READ_FILE_BYTES} bytes).`
+            );
+          }
+          const bytes = await vscode.workspace.fs.readFile(uri);
+          const buffer = Buffer.from(bytes);
+          if (buffer.includes(0)) {
+            throw new Error(
+              `Cannot read binary file "${resolved.relPath}" (contains NUL bytes).`
+            );
+          }
+          const fullText = buffer.toString('utf8');
           const lines = fullText.split(/\r?\n/);
           const from = startLine ? Math.max(1, startLine) : 1;
+
+          if (from > lines.length) {
+            return {
+              output: {
+                ok: true,
+                path: resolved.relPath,
+                start_line: from,
+                end_line: lines.length,
+                total_lines: lines.length,
+                truncated: false,
+                content: ''
+              },
+              resultPreview: `${resolved.relPath} (0 lines)`
+            };
+          }
+
           const to = endLine ? Math.min(lines.length, endLine) : lines.length;
-          const slice = lines.slice(from - 1, to).join('\n');
+          const selectedLines = lines.slice(from - 1, to);
+          const slice = selectedLines.join('\n');
           const truncated = slice.length > MAX_READ_CHARS;
           const content = truncated
             ? `${slice.slice(0, MAX_READ_CHARS)}\n\n[Truncated after ${MAX_READ_CHARS} chars]`
@@ -399,7 +451,7 @@ export async function prepareToolExecution(
               truncated,
               content
             },
-            resultPreview: `${resolved.relPath} (${to - from + 1} lines)`
+            resultPreview: `${resolved.relPath} (${selectedLines.length} lines)`
           };
         }
       };
@@ -490,7 +542,9 @@ export async function prepareToolExecution(
 
     case 'get_diagnostics': {
       const rawPath = typeof args.path === 'string' ? args.path.trim() : '';
-      const resolved = rawPath ? resolvePathInsideRoots(rawPath, roots) : null;
+      const resolved = rawPath
+        ? await resolveRealPathInsideRoots(rawPath, roots)
+        : null;
 
       return {
         name,
@@ -543,7 +597,7 @@ export async function prepareToolExecution(
     case 'write_file': {
       const rawPath = typeof args.path === 'string' ? args.path : '';
       const content = typeof args.content === 'string' ? args.content : '';
-      const resolved = resolvePathInsideRoots(rawPath, roots);
+      const resolved = await resolveRealPathInsideRoots(rawPath, roots);
       const targetUri = vscode.Uri.file(resolved.absPath);
       const exists = await fileExists(targetUri);
       const lang = detectLanguageFromPath(resolved.relPath);
@@ -578,6 +632,7 @@ export async function prepareToolExecution(
           );
         },
         run: async () => {
+          await resolveRealPathInsideRoots(resolved.absPath, roots);
           await writeTextFileAndReveal(targetUri, content);
           const lineCount = content.split(/\r?\n/).length;
           return {
@@ -598,10 +653,14 @@ export async function prepareToolExecution(
       const oldText = typeof args.old_text === 'string' ? args.old_text : '';
       const newText = typeof args.new_text === 'string' ? args.new_text : '';
       const replaceAll = Boolean(args.replace_all);
-      const resolved = resolvePathInsideRoots(rawPath, roots);
+      const resolved = await resolveRealPathInsideRoots(rawPath, roots);
       const targetUri = vscode.Uri.file(resolved.absPath);
 
       const original = await readTextFile(targetUri);
+      const preparedHash = crypto
+        .createHash('sha256')
+        .update(original, 'utf8')
+        .digest('hex');
       const { updated, replacements } = applyTextEdit(
         original,
         oldText,
@@ -650,14 +709,41 @@ export async function prepareToolExecution(
           );
         },
         run: async () => {
-          await writeTextFileAndReveal(targetUri, updated);
+          await resolveRealPathInsideRoots(resolved.absPath, roots);
+          const currentContent = await readTextFile(targetUri);
+          const currentHash = crypto
+            .createHash('sha256')
+            .update(currentContent, 'utf8')
+            .digest('hex');
+
+          let finalUpdated = updated;
+          let finalReplacements = replacements;
+          if (currentHash !== preparedHash) {
+            try {
+              const reapplied = applyTextEdit(
+                currentContent,
+                oldText,
+                newText,
+                replaceAll
+              );
+              finalUpdated = reapplied.updated;
+              finalReplacements = reapplied.replacements;
+            } catch (err) {
+              const reason = err instanceof Error ? err.message : String(err);
+              throw new Error(
+                `Edit conflict in ${resolved.relPath}: file changed on disk since edit was prepared (${reason})`
+              );
+            }
+          }
+
+          await writeTextFileAndReveal(targetUri, finalUpdated);
           return {
             output: {
               ok: true,
               path: resolved.relPath,
-              replacements
+              replacements: finalReplacements
             },
-            resultPreview: `Edited ${resolved.relPath} (${replacements} replacement${replacements === 1 ? '' : 's'})`
+            resultPreview: `Edited ${resolved.relPath} (${finalReplacements} replacement${finalReplacements === 1 ? '' : 's'})`
           };
         }
       };
@@ -665,7 +751,7 @@ export async function prepareToolExecution(
 
     case 'delete_file': {
       const rawPath = typeof args.path === 'string' ? args.path : '';
-      const resolved = resolvePathInsideRoots(rawPath, roots);
+      const resolved = await resolveRealPathInsideRoots(rawPath, roots);
       const targetUri = vscode.Uri.file(resolved.absPath);
       if (!(await fileExists(targetUri))) {
         throw new Error(`File not found: ${resolved.relPath}`);
@@ -679,6 +765,7 @@ export async function prepareToolExecution(
         approvalPolicy: 'always',
         canPreviewDiff: false,
         run: async () => {
+          await resolveRealPathInsideRoots(resolved.absPath, roots);
           await vscode.workspace.fs.delete(targetUri, {
             recursive: false,
             useTrash: true
@@ -700,7 +787,7 @@ export async function prepareToolExecution(
         throw new Error('command cannot be empty.');
       }
       const cwdArg = typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : '.';
-      const resolvedCwd = resolvePathInsideRoots(cwdArg, roots);
+      const resolvedCwd = await resolveRealPathInsideRoots(cwdArg, roots);
 
       const preview: ToolPreviewBlock[] = [
         {
@@ -721,13 +808,18 @@ export async function prepareToolExecution(
         preview,
         approvalPolicy: 'always',
         canPreviewDiff: false,
-        run: async (signal) =>
-          runShellCommand(
+        run: async (signal) => {
+          if (signal?.aborted) {
+            throw new Error('Command aborted before execution.');
+          }
+          await resolveRealPathInsideRoots(resolvedCwd.absPath, roots);
+          return runShellCommand(
             command,
             resolvedCwd.absPath,
             commandTimeoutSeconds,
             signal
-          )
+          );
+        }
       };
     }
 
@@ -742,74 +834,169 @@ async function runShellCommand(
   timeoutSeconds: number,
   signal?: AbortSignal
 ): Promise<{ output: Record<string, unknown>; resultPreview: string }> {
+  if (signal?.aborted) {
+    throw new Error('Command aborted before execution.');
+  }
+
   return new Promise((resolve, reject) => {
     const child = spawn(command, {
       cwd,
       shell: true,
-      env: process.env
+      env: process.env,
+      detached: process.platform !== 'win32'
     });
 
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
     let stdout = '';
     let stderr = '';
     let timedOut = false;
+    let aborted = false;
+    let terminated = false;
+    let settled = false;
+    let exitCode: number | null = null;
+    let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
+    let forceSettleTimer: ReturnType<typeof setTimeout> | undefined;
 
-    const append = (current: string, chunk: Buffer): string => {
-      if (current.length >= MAX_COMMAND_OUTPUT_CHARS) {
+    const appendText = (current: string, text: string): string => {
+      if (!text || current.length >= MAX_COMMAND_OUTPUT_CHARS) {
         return current;
       }
-      const next = current + chunk.toString('utf8');
+      const next = current + text;
       return next.length > MAX_COMMAND_OUTPUT_CHARS
         ? `${next.slice(0, MAX_COMMAND_OUTPUT_CHARS)}\n[Truncated]`
         : next;
     };
 
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdout = append(stdout, chunk);
-    });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderr = append(stderr, chunk);
-    });
-
-    const timer =
-      timeoutSeconds > 0
-        ? setTimeout(() => {
-            timedOut = true;
-            child.kill('SIGTERM');
-          }, timeoutSeconds * 1000)
-        : undefined;
-
-    const clearTimer = () => {
-      if (timer !== undefined) {
-        clearTimeout(timer);
+    const killProcessTree = (sig: NodeJS.Signals) => {
+      if (!child.pid) {
+        return;
+      }
+      if (process.platform === 'win32') {
+        try {
+          spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+            stdio: 'ignore',
+            windowsHide: true
+          });
+        } catch {
+          // Ignore kill errors if process already exited.
+        }
+        return;
+      }
+      try {
+        process.kill(-child.pid, sig);
+      } catch {
+        try {
+          child.kill(sig);
+        } catch {
+          // Process or group already exited.
+        }
       }
     };
 
-    const onAbort = () => {
-      child.kill('SIGTERM');
+    const clearAllTimers = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      if (sigkillTimer !== undefined) {
+        clearTimeout(sigkillTimer);
+        sigkillTimer = undefined;
+      }
+      if (forceSettleTimer !== undefined) {
+        clearTimeout(forceSettleTimer);
+        forceSettleTimer = undefined;
+      }
     };
-    signal?.addEventListener('abort', onAbort, { once: true });
 
-    child.on('error', (err) => {
-      clearTimer();
+    const finish = (code: number | null) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearAllTimers();
       signal?.removeEventListener('abort', onAbort);
-      reject(err);
-    });
-
-    child.on('close', (code) => {
-      clearTimer();
-      signal?.removeEventListener('abort', onAbort);
+      stdout = appendText(stdout, stdoutDecoder.end());
+      stderr = appendText(stderr, stderrDecoder.end());
       resolve({
         output: {
-          ok: code === 0 && !timedOut,
+          ok: code === 0 && !timedOut && !aborted,
           exit_code: code,
           timed_out: timedOut,
+          aborted,
           stdout,
           stderr
         },
         resultPreview: timedOut
           ? `Timed out after ${timeoutSeconds}s`
-          : `Exit code ${code ?? 'unknown'}`
+          : aborted
+            ? 'Aborted'
+            : `Exit code ${code ?? 'unknown'}`
       });
+    };
+
+    const terminate = (reason: 'timeout' | 'abort') => {
+      if (terminated || settled) {
+        return;
+      }
+      terminated = true;
+      if (reason === 'timeout') {
+        timedOut = true;
+      } else {
+        aborted = true;
+      }
+      killProcessTree('SIGTERM');
+      sigkillTimer = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        killProcessTree('SIGKILL');
+        forceSettleTimer = setTimeout(() => {
+          if (settled) {
+            return;
+          }
+          child.stdin?.destroy();
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(exitCode);
+        }, FORCE_SETTLE_GRACE_MS);
+      }, SIGKILL_ESCALATION_MS);
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdout = appendText(stdout, stdoutDecoder.write(chunk));
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr = appendText(stderr, stderrDecoder.write(chunk));
+    });
+
+    const timer =
+      timeoutSeconds > 0
+        ? setTimeout(() => {
+            terminate('timeout');
+          }, timeoutSeconds * 1000)
+        : undefined;
+
+    const onAbort = () => {
+      terminate('abort');
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    child.on('exit', (code) => {
+      exitCode = code;
+    });
+
+    child.on('error', (err) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearAllTimers();
+      signal?.removeEventListener('abort', onAbort);
+      reject(err);
+    });
+
+    child.on('close', (code) => {
+      finish(code);
     });
   });
 }
@@ -834,7 +1021,7 @@ export async function createFileFromCodeInteractive(
     }
 
     try {
-      const resolved = resolvePathInsideRoots(input, roots);
+      const resolved = await resolveRealPathInsideRoots(input, roots);
       const uri = vscode.Uri.file(resolved.absPath);
       if (await fileExists(uri)) {
         const confirm = await vscode.window.showWarningMessage(

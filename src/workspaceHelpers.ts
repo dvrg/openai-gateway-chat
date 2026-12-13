@@ -1,9 +1,37 @@
+import * as fs from 'node:fs';
+import * as fsPromises from 'node:fs/promises';
 import * as path from 'node:path';
 
 export interface ResolvedWorkspacePath {
   absPath: string;
   relPath: string;
   rootPath: string;
+}
+
+function isInsideRoot(resolved: string, root: string): boolean {
+  if (resolved === root) {
+    return true;
+  }
+  const rootPrefix =
+    root === path.parse(root).root || root.endsWith(path.sep)
+      ? root
+      : `${root}${path.sep}`;
+  return resolved.startsWith(rootPrefix);
+}
+
+function matchRootBasename(trimmed: string, root: string): string | null {
+  const base = path.basename(root);
+  if (!base) {
+    return null;
+  }
+  const normalized = trimmed.replace(/^(?:\.[\\/])+/, '');
+  if (normalized === base) {
+    return '.';
+  }
+  if (normalized.startsWith(`${base}/`) || normalized.startsWith(`${base}\\`)) {
+    return normalized.slice(base.length + 1) || '.';
+  }
+  return null;
 }
 
 export function resolvePathInsideRoots(
@@ -27,7 +55,7 @@ export function resolvePathInsideRoots(
   if (isAbs) {
     const resolved = path.resolve(trimmed);
     for (const root of normalizedRoots) {
-      if (resolved === root || resolved.startsWith(root + path.sep)) {
+      if (isInsideRoot(resolved, root)) {
         const rel = path.relative(root, resolved) || '.';
         return { absPath: resolved, relPath: rel, rootPath: root };
       }
@@ -37,9 +65,43 @@ export function resolvePathInsideRoots(
     );
   }
 
+  if (normalizedRoots.length > 1) {
+    for (const root of normalizedRoots) {
+      const candidate = path.resolve(root, trimmed);
+      if (isInsideRoot(candidate, root) && fs.existsSync(candidate)) {
+        const rel = path.relative(root, candidate) || '.';
+        return { absPath: candidate, relPath: rel, rootPath: root };
+      }
+    }
+
+    const basenameMatches: Array<{ root: string; candidate: string }> = [];
+    for (const root of normalizedRoots) {
+      const subPath = matchRootBasename(trimmed, root);
+      if (subPath !== null) {
+        const candidate = path.resolve(root, subPath);
+        if (!isInsideRoot(candidate, root)) {
+          throw new Error(
+            `Access denied: relative path "${inputPath}" escapes the workspace root.`
+          );
+        }
+        basenameMatches.push({ root, candidate });
+      }
+    }
+    if (basenameMatches.length > 0) {
+      const existing = basenameMatches.find((m) => fs.existsSync(m.candidate));
+      const chosen = existing ?? basenameMatches[0];
+      const rel = path.relative(chosen.root, chosen.candidate) || '.';
+      return {
+        absPath: chosen.candidate,
+        relPath: rel,
+        rootPath: chosen.root
+      };
+    }
+  }
+
   const primaryRoot = normalizedRoots[0];
   const resolved = path.resolve(primaryRoot, trimmed);
-  if (resolved !== primaryRoot && !resolved.startsWith(primaryRoot + path.sep)) {
+  if (!isInsideRoot(resolved, primaryRoot)) {
     throw new Error(
       `Access denied: relative path "${inputPath}" escapes the workspace root.`
     );
@@ -47,6 +109,88 @@ export function resolvePathInsideRoots(
 
   const rel = path.relative(primaryRoot, resolved) || '.';
   return { absPath: resolved, relPath: rel, rootPath: primaryRoot };
+}
+
+async function canonicalizePathWithAncestors(
+  targetPath: string,
+  depth = 0
+): Promise<string> {
+  if (depth > 40) {
+    throw new Error(`Too many levels of symbolic links resolving "${targetPath}".`);
+  }
+
+  let current = path.resolve(targetPath);
+  const trailingSegments: string[] = [];
+
+  while (true) {
+    try {
+      const real = await fsPromises.realpath(current);
+      return trailingSegments.length > 0
+        ? path.join(real, ...trailingSegments.reverse())
+        : real;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ELOOP') {
+        throw new Error(`Too many levels of symbolic links resolving "${targetPath}".`);
+      }
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        throw err;
+      }
+
+      // Resolve dangling symlinks instead of skipping past them to a parent directory.
+      try {
+        const stat = await fsPromises.lstat(current);
+        if (stat.isSymbolicLink()) {
+          const rawTarget = await fsPromises.readlink(current);
+          const nextTarget = path.resolve(path.dirname(current), rawTarget);
+          const resolvedLinkTarget = await canonicalizePathWithAncestors(
+            nextTarget,
+            depth + 1
+          );
+          return trailingSegments.length > 0
+            ? path.join(resolvedLinkTarget, ...trailingSegments.reverse())
+            : resolvedLinkTarget;
+        }
+      } catch (lstatErr) {
+        const lstatCode = (lstatErr as NodeJS.ErrnoException)?.code;
+        if (lstatCode !== 'ENOENT' && lstatCode !== 'ENOTDIR') {
+          throw lstatErr;
+        }
+      }
+
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return trailingSegments.length > 0
+          ? path.join(current, ...trailingSegments.reverse())
+          : current;
+      }
+      trailingSegments.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+export async function resolveRealPathInsideRoots(
+  inputPath: string,
+  workspaceRoots: string[]
+): Promise<ResolvedWorkspacePath> {
+  const resolved = resolvePathInsideRoots(inputPath, workspaceRoots);
+  const normalizedRoots = workspaceRoots.map((r) => path.resolve(r));
+  const realRoots = await Promise.all(
+    normalizedRoots.map((root) => canonicalizePathWithAncestors(root))
+  );
+  const realTarget = await canonicalizePathWithAncestors(resolved.absPath);
+
+  const insideAnyRealRoot = realRoots.some((realRoot) =>
+    isInsideRoot(realTarget, realRoot)
+  );
+  if (!insideAnyRealRoot) {
+    throw new Error(
+      `Access denied: path "${inputPath}" resolves outside the open workspace folder.`
+    );
+  }
+
+  return resolved;
 }
 
 export function applyTextEdit(
