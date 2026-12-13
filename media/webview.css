@@ -185,7 +185,7 @@ button:disabled {
   flex-direction: column;
   gap: 8px;
   flex-shrink: 0;
-  max-block-size: calc(100dvh - 150px);
+  max-block-size: calc(100dvh - 185px);
   overflow-y: auto;
 }
 
@@ -247,7 +247,7 @@ button:disabled {
   flex-direction: column;
   gap: 8px;
   flex-shrink: 0;
-  max-block-size: calc(100dvh - 150px);
+  max-block-size: calc(100dvh - 185px);
   overflow-y: auto;
 }
 
@@ -1546,6 +1546,8 @@ body.vscode-light .mode-option-tag.tag-auto {
 
 @container (max-width: 320px) {
   .mode-trigger {
+    flex-shrink: 0;
+    min-inline-size: auto;
     padding: 3px 5px;
     gap: 3px;
   }
