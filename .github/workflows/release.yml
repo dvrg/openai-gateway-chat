@@ -15,6 +15,11 @@ on:
         required: false
         default: false
         type: boolean
+      publish_openvsx:
+        description: 'Publish VSIX to Open VSX Registry (requires OVSX_PAT secret)'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -46,16 +51,25 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_PUBLISH_OPENVSX: ${{ inputs.publish_openvsx }}
         run: |
           set -euo pipefail
 
           PKG_NAME="$(node -p "require('./package.json').name")"
           PKG_VERSION="$(node -p "require('./package.json').version")"
+          PKG_PUBLISHER="$(node -p "require('./package.json').publisher || ''")"
+
+          if [ -z "$PKG_PUBLISHER" ]; then
+            echo "::error::package.json 'publisher' field is required to publish to Open VSX."
+            exit 1
+          fi
 
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
             TAG="${INPUT_TAG:-v${PKG_VERSION}}"
+            PUBLISH_OPENVSX="${INPUT_PUBLISH_OPENVSX:-true}"
           else
             TAG="$GITHUB_REF_NAME"
+            PUBLISH_OPENVSX="true"
           fi
 
           if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
@@ -79,8 +93,10 @@ jobs:
           {
             echo "tag=${TAG}"
             echo "version=${PKG_VERSION}"
+            echo "publisher=${PKG_PUBLISHER}"
             echo "vsix_file=${VSIX_FILE}"
             echo "is_prerelease=${IS_PRERELEASE}"
+            echo "publish_openvsx=${PUBLISH_OPENVSX}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Run tests
@@ -89,9 +105,14 @@ jobs:
       - name: Package VSIX
         env:
           VSIX_FILE: ${{ steps.meta.outputs.vsix_file }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
         run: |
           set -euo pipefail
-          npm run package
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            npm run package -- --pre-release
+          else
+            npm run package
+          fi
           if [ ! -f "$VSIX_FILE" ]; then
             echo "::error::Expected packaged VSIX file '$VSIX_FILE' was not created."
             exit 1
@@ -142,3 +163,33 @@ jobs:
               --generate-notes \
               "${EXTRA_ARGS[@]}"
           fi
+
+      - name: Publish to Open VSX Registry
+        if: steps.meta.outputs.publish_openvsx == 'true'
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+          PUBLISHER: ${{ steps.meta.outputs.publisher }}
+          VSIX_FILE: ${{ steps.meta.outputs.vsix_file }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$OVSX_PAT" ]; then
+            echo "::error::Missing OVSX_PAT secret. Add your Open VSX access token under Settings -> Secrets and variables -> Actions (or set publish_openvsx to false on workflow_dispatch)."
+            exit 1
+          fi
+
+          NS_STATUS="$(curl -sS -o /dev/null -w '%{http_code}' "https://open-vsx.org/api/${PUBLISHER}")"
+          if [ "$NS_STATUS" = "404" ]; then
+            echo "Namespace '${PUBLISHER}' not found on Open VSX. Creating namespace..."
+            npx --yes ovsx create-namespace "$PUBLISHER" -p "$OVSX_PAT"
+          elif [ "$NS_STATUS" != "200" ]; then
+            echo "::warning::Unexpected HTTP ${NS_STATUS} checking Open VSX namespace '${PUBLISHER}'. Proceeding to publish..."
+          fi
+
+          PUBLISH_ARGS=("$VSIX_FILE" -p "$OVSX_PAT" --skip-duplicate)
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            PUBLISH_ARGS+=(--pre-release)
+          fi
+
+          npx --yes ovsx publish "${PUBLISH_ARGS[@]}"

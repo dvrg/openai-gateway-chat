@@ -130,7 +130,7 @@ code --install-extension ./openai-gateway-chat-0.8.0.vsix --force
 
 ## Automated Releases
 
-GitHub Actions (`.github/workflows/release.yml`) automatically tests, packages, and publishes `.vsix` releases to GitHub Releases:
+GitHub Actions (`.github/workflows/release.yml`) automatically tests, packages, and publishes `.vsix` releases to **GitHub Releases** and the **Open VSX Registry** (`open-vsx.org`):
 
 - **Makefile release helper**:
 
@@ -152,5 +152,15 @@ git tag v0.8.0
 git push origin v0.8.0
 ```
 
-- **Manual trigger**: Run the **Release VSIX** workflow from the GitHub Actions tab (`workflow_dispatch`), optionally specifying a `tag` (defaults to `v<package.json version>`) and `prerelease` flag.
-- **Published assets**: Creates (or updates) the GitHub Release for that tag with `<name>-<version>.vsix`, `<name>-<version>.vsix.sha256`, install commands, and auto-generated release notes.
+- **Manual trigger**: Run the **Release VSIX** workflow from the GitHub Actions tab (`workflow_dispatch`), optionally specifying a `tag` (defaults to `v<package.json version>`), `prerelease` flag, and `publish_openvsx` toggle (defaults to `true`).
+- **Published assets**: Creates (or updates) the GitHub Release for that tag with `<name>-<version>.vsix`, `<name>-<version>.vsix.sha256`, install commands, and auto-generated release notes, then publishes the `.vsix` to Open VSX (auto-creating the `dvrg` namespace if needed).
+
+### Open VSX Registry Setup (One-Time)
+
+Before the workflow can publish to [open-vsx.org](https://open-vsx.org), complete these one-time steps from the [Open VSX Publishing Guide](https://github.com/eclipse-openvsx/openvsx/wiki/Publishing-Extensions):
+
+1. **Create an Eclipse account**: Register at [accounts.eclipse.org/user/register](https://accounts.eclipse.org/user/register) with your **GitHub Username** matching the GitHub account you use on `open-vsx.org`.
+2. **Sign the Publisher Agreement**: Log in to [open-vsx.org](https://open-vsx.org) with GitHub, open [Profile Settings](https://open-vsx.org/user-settings/profile), click **Log in with Eclipse**, and accept **Show Publisher Agreement**.
+3. **Create an access token**: Generate a token under [open-vsx.org/user-settings/tokens](https://open-vsx.org/user-settings/tokens).
+4. **Add the GitHub Actions secret**: In your GitHub repository go to **Settings → Secrets and variables → Actions → New repository secret**, name it `OVSX_PAT`, and paste the token.
+5. **Namespace creation**: The workflow checks `https://open-vsx.org/api/dvrg` and automatically runs `npx ovsx create-namespace dvrg -p "$OVSX_PAT"` if the namespace does not yet exist. To mark published extensions as **verified**, follow [Claiming Namespace Ownership](https://github.com/eclipse-openvsx/openvsx/wiki/Namespace-Access).
