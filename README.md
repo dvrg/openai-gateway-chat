@@ -130,7 +130,7 @@ code --install-extension ./openai-gateway-chat-0.8.0.vsix --force
 
 ## Automated Releases
 
-GitHub Actions (`.github/workflows/release.yml`) automatically tests, packages, and publishes `.vsix` releases to **GitHub Releases** and the **Open VSX Registry** (`open-vsx.org`):
+GitHub Actions (`.github/workflows/release.yml`) automatically tests, packages, and publishes `.vsix` releases to **GitHub Releases**, **Open VSX Registry** (`open-vsx.org`), and **Visual Studio Marketplace** (`marketplace.visualstudio.com`):
 
 - **Makefile release helper**:
 
@@ -152,8 +152,22 @@ git tag v0.8.0
 git push origin v0.8.0
 ```
 
-- **Manual trigger**: Run the **Release VSIX** workflow from the GitHub Actions tab (`workflow_dispatch`), optionally specifying a `tag` (defaults to `v<package.json version>`), `prerelease` flag, and `publish_openvsx` toggle (defaults to `true`).
-- **Published assets**: Creates (or updates) the GitHub Release for that tag with `<name>-<version>.vsix`, `<name>-<version>.vsix.sha256`, install commands, and auto-generated release notes, then publishes the `.vsix` to Open VSX (auto-creating the `dvrg` namespace if needed).
+- **Manual trigger**: Run the **Release VSIX** workflow from the GitHub Actions tab (`workflow_dispatch`), optionally specifying a `tag` (defaults to `v<package.json version>`), `prerelease` flag, `publish_openvsx` toggle (defaults to `true`), and `publish_marketplace` toggle (defaults to `true`).
+- **Published assets**: Creates (or updates) the GitHub Release for that tag with `<name>-<version>.vsix`, `<name>-<version>.vsix.sha256`, install commands, and auto-generated release notes, then publishes the `.vsix` to Open VSX (auto-creating the `dvrg` namespace if needed) and Visual Studio Marketplace via Trusted Publishing (OIDC).
+
+### Visual Studio Marketplace Setup (One-Time — Trusted Publishing)
+
+Before the workflow can publish to [marketplace.visualstudio.com](https://marketplace.visualstudio.com), configure **Trusted Publishing (OIDC)** (no PAT or GitHub secret required):
+
+1. **Create or open your publisher**: Sign in to the [Visual Studio Marketplace publisher management page](https://marketplace.visualstudio.com/manage) and create or select publisher ID `dvrg` (must match `publisher` in `package.json`).
+2. **Create a Trusted Publishing policy**: Select **Trusted Publishing** → expand **Create** and enter:
+   - **Policy name**: e.g., `Release workflow`
+   - **Repository owner**: `dvrg`
+   - **Repository**: `openai-gateway-chat`
+   - **Workflow**: `release.yml`
+   - **Environment**: *(leave empty)*
+3. **Click Create**: For private repositories, run the workflow within 48 hours after creating the policy to activate it permanently.
+4. **Pre-release versioning**: Visual Studio Marketplace requires numeric `MAJOR.MINOR.PATCH` versions (e.g., `0.8.1` with `prerelease: true`) and does not support hyphenated prerelease suffixes like `0.8.1-beta.1`.
 
 ### Open VSX Registry Setup (One-Time)
 

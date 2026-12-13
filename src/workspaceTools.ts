@@ -339,7 +339,7 @@ export async function prepareToolExecution(
         run: async () => {
           if (!roots.length) {
             throw new Error(
-              'No workspace folder is open in Antigravity IDE. Open a folder first.'
+              `No workspace folder is open in ${vscode.env.appName || 'the IDE'}. Open a folder first.`
             );
           }
           const uris = await vscode.workspace.findFiles(
@@ -430,7 +430,7 @@ export async function prepareToolExecution(
         run: async () => {
           if (!roots.length) {
             throw new Error(
-              'No workspace folder is open in Antigravity IDE. Open a folder first.'
+              `No workspace folder is open in ${vscode.env.appName || 'the IDE'}. Open a folder first.`
             );
           }
           const regex = isRegex ? new RegExp(query, 'i') : null;

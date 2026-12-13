@@ -700,7 +700,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       : 'No workspace folder is currently open (mutating workspace tools will fail unless a folder is opened).';
 
     const agentGuidance = [
-      'You are running in Agent Mode inside Antigravity IDE with workspace tools.',
+      `You are running in Agent Mode inside ${vscode.env.appName || 'the IDE'} with workspace tools.`,
       workspaceNote,
       'Always use workspace-relative paths when calling tools.',
       'Inspect existing files with list_files, read_file, or search_files before modifying them.',

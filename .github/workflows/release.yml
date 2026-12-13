@@ -20,9 +20,15 @@ on:
         required: false
         default: true
         type: boolean
+      publish_marketplace:
+        description: 'Publish VSIX to Visual Studio Marketplace (requires Trusted Publishing policy)'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
+  id-token: write
 
 concurrency:
   group: release-${{ github.ref }}
@@ -52,6 +58,7 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
           INPUT_PUBLISH_OPENVSX: ${{ inputs.publish_openvsx }}
+          INPUT_PUBLISH_MARKETPLACE: ${{ inputs.publish_marketplace }}
         run: |
           set -euo pipefail
 
@@ -67,9 +74,11 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
             TAG="${INPUT_TAG:-v${PKG_VERSION}}"
             PUBLISH_OPENVSX="${INPUT_PUBLISH_OPENVSX:-true}"
+            PUBLISH_MARKETPLACE="${INPUT_PUBLISH_MARKETPLACE:-true}"
           else
             TAG="$GITHUB_REF_NAME"
             PUBLISH_OPENVSX="true"
+            PUBLISH_MARKETPLACE="true"
           fi
 
           if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
@@ -97,6 +106,7 @@ jobs:
             echo "vsix_file=${VSIX_FILE}"
             echo "is_prerelease=${IS_PRERELEASE}"
             echo "publish_openvsx=${PUBLISH_OPENVSX}"
+            echo "publish_marketplace=${PUBLISH_MARKETPLACE}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Run tests
@@ -193,3 +203,24 @@ jobs:
           fi
 
           npx --yes ovsx publish "${PUBLISH_ARGS[@]}"
+
+      - name: Publish to Visual Studio Marketplace
+        if: steps.meta.outputs.publish_marketplace == 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          VSIX_FILE: ${{ steps.meta.outputs.vsix_file }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$VERSION" == *-* ]]; then
+            echo "::error::Visual Studio Marketplace does not support hyphenated prerelease versions ('${VERSION}'). Use a numeric MAJOR.MINOR.PATCH version (e.g. 0.8.1) with prerelease=true, or set publish_marketplace=false."
+            exit 1
+          fi
+
+          PUBLISH_ARGS=(--oidc --packagePath "$VSIX_FILE" --skip-duplicate)
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            PUBLISH_ARGS+=(--pre-release)
+          fi
+
+          npx vsce publish "${PUBLISH_ARGS[@]}"

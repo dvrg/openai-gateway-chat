@@ -4,6 +4,11 @@
   "description": "Private OpenAI-compatible AI gateway chat sidebar and code actions for Antigravity IDE / VS Code (CPAMP, CLIProxyAPI, Ollama, LiteLLM, vLLM, OpenRouter, etc.).",
   "version": "0.8.0",
   "publisher": "dvrg",
+  "icon": "media/icon.png",
+  "galleryBanner": {
+    "color": "#0f172a",
+    "theme": "dark"
+  },
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -184,7 +189,7 @@
   "devDependencies": {
     "@types/node": "^22.15.0",
     "@types/vscode": "^1.95.0",
-    "@vscode/vsce": "^3.3.2",
+    "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.25.0",
     "typescript": "^5.8.2"
   }

@@ -12,7 +12,7 @@ export function resolvePathInsideRoots(
 ): ResolvedWorkspacePath {
   if (!workspaceRoots.length) {
     throw new Error(
-      'No workspace folder is open in Antigravity IDE. Open a folder first.'
+      'No workspace folder is open in the IDE. Open a folder first.'
     );
   }
 
