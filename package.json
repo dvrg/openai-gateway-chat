@@ -1,0 +1,191 @@
+{
+  "name": "openai-gateway-chat",
+  "displayName": "AI Gateway Chat (OpenAI-Compatible)",
+  "description": "Private OpenAI-compatible AI gateway chat sidebar and code actions for Antigravity IDE / VS Code (CPAMP, CLIProxyAPI, Ollama, LiteLLM, vLLM, OpenRouter, etc.).",
+  "version": "0.8.0",
+  "publisher": "dvrg",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dvrg/openai-gateway-chat.git"
+  },
+  "homepage": "https://github.com/dvrg/openai-gateway-chat#readme",
+  "bugs": {
+    "url": "https://github.com/dvrg/openai-gateway-chat/issues"
+  },
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "AI",
+    "Chat",
+    "Other"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "aiGatewayChat",
+          "title": "AI Gateway",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "aiGatewayChat": [
+        {
+          "type": "webview",
+          "id": "aiGatewayChat.sidebar",
+          "name": "AI Gateway Chat"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "aiGatewayChat.openChat",
+        "title": "AI Gateway: Open Chat"
+      },
+      {
+        "command": "aiGatewayChat.openHistory",
+        "title": "AI Gateway: Show Chat History"
+      },
+      {
+        "command": "aiGatewayChat.explainSelection",
+        "title": "AI Gateway: Explain Selected Code"
+      },
+      {
+        "command": "aiGatewayChat.refactorSelection",
+        "title": "AI Gateway: Refactor Selected Code"
+      },
+      {
+        "command": "aiGatewayChat.fixSelection",
+        "title": "AI Gateway: Fix Selected Code"
+      },
+      {
+        "command": "aiGatewayChat.setApiKey",
+        "title": "AI Gateway: Set API Key"
+      },
+      {
+        "command": "aiGatewayChat.clearApiKey",
+        "title": "AI Gateway: Clear API Key"
+      },
+      {
+        "command": "aiGatewayChat.refreshSkills",
+        "title": "AI Gateway: Reload Skills"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "submenu": "aiGatewayChat.editorSubmenu",
+          "group": "aiGateway@1",
+          "when": "editorHasSelection"
+        }
+      ],
+      "aiGatewayChat.editorSubmenu": [
+        {
+          "command": "aiGatewayChat.explainSelection",
+          "group": "1_actions@1"
+        },
+        {
+          "command": "aiGatewayChat.refactorSelection",
+          "group": "1_actions@2"
+        },
+        {
+          "command": "aiGatewayChat.fixSelection",
+          "group": "1_actions@3"
+        }
+      ]
+    },
+    "submenus": [
+      {
+        "id": "aiGatewayChat.editorSubmenu",
+        "label": "AI Gateway"
+      }
+    ],
+    "configuration": {
+      "title": "AI Gateway Chat",
+      "properties": {
+        "aiGatewayChat.baseUrl": {
+          "type": "string",
+          "default": "http://localhost:11434/v1",
+          "description": "Base URL for any OpenAI-compatible AI gateway (works with or without a trailing /v1, e.g., CPAMP, CLIProxyAPI, Ollama, LiteLLM, vLLM, OpenRouter)."
+        },
+        "aiGatewayChat.defaultModel": {
+          "type": "string",
+          "default": "",
+          "description": "Default model ID to select when loading the chat sidebar."
+        },
+        "aiGatewayChat.systemPrompt": {
+          "type": "string",
+          "default": "You are a concise, accurate coding assistant inside an IDE. Use fenced code blocks with language tags for code.",
+          "description": "System prompt sent at the start of each chat conversation."
+        },
+        "aiGatewayChat.temperature": {
+          "type": "number",
+          "default": 0.2,
+          "minimum": 0,
+          "maximum": 2,
+          "description": "Sampling temperature sent to /chat/completions."
+        },
+        "aiGatewayChat.maxTokens": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "description": "Maximum tokens to generate (0 = omit and use server default)."
+        },
+        "aiGatewayChat.extraHeaders": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Optional extra HTTP headers sent with gateway requests."
+        },
+        "aiGatewayChat.maxAgentSteps": {
+          "type": "integer",
+          "default": 25,
+          "minimum": 0,
+          "maximum": 500,
+          "description": "Maximum autonomous tool-calling iterations per turn in Agent Mode (0 = unlimited; when reached, a Continue button lets you resume)."
+        },
+        "aiGatewayChat.commandTimeoutSeconds": {
+          "type": "integer",
+          "default": 120,
+          "minimum": 0,
+          "maximum": 3600,
+          "description": "Timeout in seconds for run_command tool executions (0 = no timeout)."
+        },
+        "aiGatewayChat.enableRunCommand": {
+          "type": "boolean",
+          "default": true,
+          "description": "Allow Agent Mode to propose terminal commands (always requires explicit user approval)."
+        },
+        "aiGatewayChat.extraSkillPaths": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "description": "Additional directories to scan for Agent Skills (subfolders containing SKILL.md). Supports ~ for home directory."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "node esbuild.mjs",
+    "typecheck": "tsc --noEmit",
+    "pretest": "npm run compile",
+    "test": "node --test test/*.test.mjs",
+    "package": "npm run typecheck && npm run compile && npx vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/vscode": "^1.95.0",
+    "@vscode/vsce": "^3.3.2",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.2"
+  }
+}

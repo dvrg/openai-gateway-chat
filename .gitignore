@@ -1,0 +1,17 @@
+# Dependencies
+node_modules/
+
+# Build output & packaged extensions
+dist/
+*.vsix
+
+# Logs & environment files
+*.log
+npm-debug.log*
+.env
+.env.*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode-test/
