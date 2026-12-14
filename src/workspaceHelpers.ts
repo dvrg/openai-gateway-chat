@@ -1,5 +1,16 @@
 import * as path from 'node:path';
 
+export const READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'list_files',
+  'read_file',
+  'search_files',
+  'get_diagnostics'
+]);
+
+export function isReadOnlyToolName(name: string): boolean {
+  return READ_ONLY_TOOL_NAMES.has(name);
+}
+
 export interface ResolvedWorkspacePath {
   absPath: string;
   relPath: string;
@@ -136,6 +147,20 @@ export function normalizeCommandTimeoutSeconds(value: number): number {
     return 0;
   }
   return Math.min(3600, Math.floor(value));
+}
+
+export function normalizeMaxParallelSubagents(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) {
+    return 3;
+  }
+  return Math.min(8, Math.max(1, Math.floor(value)));
+}
+
+export function normalizeSubagentMaxSteps(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) {
+    return 12;
+  }
+  return Math.min(100, Math.max(1, Math.floor(value)));
 }
 
 const EXTENSION_LANGUAGES: Record<string, string> = {

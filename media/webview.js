@@ -25,6 +25,8 @@
   const defaultModelInput = document.getElementById('default-model-input');
   const maxAgentStepsInput = document.getElementById('max-agent-steps-input');
   const commandTimeoutInput = document.getElementById('command-timeout-input');
+  const maxParallelSubagentsInput = document.getElementById('max-parallel-subagents-input');
+  const subagentMaxStepsInput = document.getElementById('subagent-max-steps-input');
   const saveSettingsBtn = document.getElementById('save-settings-btn');
   const clearKeyBtn = document.getElementById('clear-key-btn');
   const connectionStatus = document.getElementById('connection-status');
@@ -1500,6 +1502,193 @@
     return container;
   }
 
+  const articleRefs = new WeakMap();
+  const toolGroupRefs = new WeakMap();
+  const toolRowRefs = new WeakMap();
+  const subagentGroupRefs = new WeakMap();
+  const subagentCardRefs = new WeakMap();
+  const approvalListRefs = new WeakMap();
+  const approvalCardRefs = new WeakMap();
+
+  function bumpMessageRev(msg) {
+    if (msg) {
+      msg._rev = (msg._rev || 0) + 1;
+    }
+  }
+
+  function moveNodeBefore(parent, node, refNode) {
+    if (node.parentNode === parent && node.nextSibling === refNode) {
+      return;
+    }
+    if (node.parentNode === parent && 'moveBefore' in Element.prototype) {
+      try {
+        parent.moveBefore(node, refNode);
+        return;
+      } catch {
+        // Fallback to insertBefore
+      }
+    }
+    parent.insertBefore(node, refNode);
+  }
+
+  function reconcileOrderedChildren(parent, desiredChildren) {
+    const desiredSet = new Set(desiredChildren);
+    let child = parent.firstChild;
+    while (child) {
+      const next = child.nextSibling;
+      if (!desiredSet.has(child)) {
+        parent.removeChild(child);
+      }
+      child = next;
+    }
+    let cursor = parent.firstChild;
+    for (const desired of desiredChildren) {
+      if (desired === cursor) {
+        cursor = cursor.nextSibling;
+      } else {
+        moveNodeBefore(parent, desired, cursor);
+      }
+    }
+  }
+
+  function getToolPreviewSignature(tc) {
+    if (Array.isArray(tc.preview) && tc.preview.length > 0) {
+      return tc.preview
+        .map(
+          (block) =>
+            `${block.kind || ''}\0${block.label || ''}\0${block.language || ''}\0${block.note || ''}\0${block.code || ''}`
+        )
+        .join('\x01');
+    }
+    return `args:${tc.name || ''}\0${tc.argsPreview || ''}`;
+  }
+
+  function createToolRowElement(tc, key) {
+    const wrap = document.createElement('div');
+    wrap.className = 'tool-row-wrap';
+    wrap.dataset.toolCallId = key;
+
+    const rowBtn = document.createElement('button');
+    rowBtn.type = 'button';
+    rowBtn.className = 'tool-row';
+
+    const icon = document.createElement('span');
+    icon.className = 'tool-row-icon';
+    rowBtn.appendChild(icon);
+
+    const textSpan = document.createElement('span');
+    textSpan.className = 'tool-row-summary';
+    rowBtn.appendChild(textSpan);
+
+    wrap.appendChild(rowBtn);
+
+    const refs = {
+      tc,
+      rowBtn,
+      icon,
+      status: null,
+      textSpan,
+      metaSpan: null,
+      detailsEl: null,
+      resultLineEl: null,
+      previewEl: null,
+      previewSig: null
+    };
+    toolRowRefs.set(wrap, refs);
+
+    rowBtn.addEventListener('click', () => {
+      const current = toolRowRefs.get(wrap);
+      if (!current || !current.tc) {
+        return;
+      }
+      current.tc.expanded = !current.tc.expanded;
+      patchToolRowElement(wrap, current.tc);
+    });
+
+    patchToolRowElement(wrap, tc);
+    return wrap;
+  }
+
+  function patchToolRowElement(wrap, tc) {
+    const refs = toolRowRefs.get(wrap);
+    if (!refs) {
+      return;
+    }
+    refs.tc = tc;
+    refs.rowBtn.setAttribute('aria-expanded', String(Boolean(tc.expanded)));
+
+    if (refs.status !== tc.status) {
+      refs.status = tc.status;
+      refs.icon.className = `tool-row-icon status-${tc.status}`;
+      refs.icon.textContent = '';
+      if (tc.status === 'running') {
+        const spin = document.createElement('span');
+        spin.className = 'agw-spinner agw-spinner-sm';
+        refs.icon.appendChild(spin);
+      } else {
+        refs.icon.textContent = toolRowIcon(tc.status);
+      }
+    }
+
+    const summaryText = tc.summary || tc.name;
+    if (refs.textSpan.textContent !== summaryText) {
+      refs.textSpan.textContent = summaryText;
+    }
+
+    if (tc.resultPreview) {
+      if (!refs.metaSpan) {
+        refs.metaSpan = document.createElement('span');
+        refs.metaSpan.className = 'tool-row-meta';
+        refs.rowBtn.appendChild(refs.metaSpan);
+      }
+      if (refs.metaSpan.textContent !== tc.resultPreview) {
+        refs.metaSpan.textContent = tc.resultPreview;
+      }
+    } else if (refs.metaSpan) {
+      refs.metaSpan.remove();
+      refs.metaSpan = null;
+    }
+
+    if (tc.expanded) {
+      if (!refs.detailsEl) {
+        refs.detailsEl = document.createElement('div');
+        refs.detailsEl.className = 'tool-row-details';
+        wrap.appendChild(refs.detailsEl);
+      }
+
+      const desiredDetailChildren = [];
+      if (tc.resultPreview) {
+        if (!refs.resultLineEl) {
+          refs.resultLineEl = document.createElement('div');
+          refs.resultLineEl.className = 'tool-result-preview';
+        }
+        if (refs.resultLineEl.textContent !== tc.resultPreview) {
+          refs.resultLineEl.textContent = tc.resultPreview;
+        }
+        desiredDetailChildren.push(refs.resultLineEl);
+      } else {
+        refs.resultLineEl = null;
+      }
+
+      const nextPreviewSig = getToolPreviewSignature(tc);
+      if (nextPreviewSig !== refs.previewSig) {
+        refs.previewSig = nextPreviewSig;
+        refs.previewEl = renderToolPreviewBlocks(tc);
+      }
+      if (refs.previewEl) {
+        desiredDetailChildren.push(refs.previewEl);
+      }
+
+      reconcileOrderedChildren(refs.detailsEl, desiredDetailChildren);
+    } else if (refs.detailsEl) {
+      refs.detailsEl.remove();
+      refs.detailsEl = null;
+      refs.resultLineEl = null;
+      refs.previewEl = null;
+      refs.previewSig = null;
+    }
+  }
+
   function createToolGroupElement(
     msg,
     groupTools,
@@ -1509,15 +1698,7 @@
     const details = document.createElement('details');
     details.className = 'tool-group';
     details.open = Boolean(msg.toolsExpanded);
-    details.addEventListener('toggle', () => {
-      msg.toolsExpanded = details.open;
-    });
 
-    const summaryInfo = summarizeToolGroup(
-      groupTools,
-      isActiveAssistant,
-      hasPendingApproval
-    );
     const summaryEl = document.createElement('summary');
     summaryEl.className = 'tool-group-summary';
 
@@ -1526,108 +1707,398 @@
     chevron.textContent = '▸';
     summaryEl.appendChild(chevron);
 
-    if (summaryInfo.indicator === 'spinner') {
-      const spinner = document.createElement('span');
-      spinner.className = 'agw-spinner';
-      summaryEl.appendChild(spinner);
-    } else if (summaryInfo.indicator === 'wait') {
-      const waitDot = document.createElement('span');
-      waitDot.className = 'status-dot-wait';
-      summaryEl.appendChild(waitDot);
-    }
-
     const titleSpan = document.createElement('span');
     titleSpan.className = 'tool-group-title';
-    titleSpan.textContent = summaryInfo.title;
     summaryEl.appendChild(titleSpan);
-
-    if (summaryInfo.errors > 0) {
-      const errPill = document.createElement('span');
-      errPill.className = 'tool-group-errors';
-      errPill.textContent = `${summaryInfo.errors} failed`;
-      summaryEl.appendChild(errPill);
-    }
 
     details.appendChild(summaryEl);
 
     const timeline = document.createElement('div');
     timeline.className = 'tool-timeline';
-
-    for (const tc of groupTools) {
-      const wrap = document.createElement('div');
-      wrap.className = 'tool-row-wrap';
-
-      const rowBtn = document.createElement('button');
-      rowBtn.type = 'button';
-      rowBtn.className = 'tool-row';
-      rowBtn.setAttribute('aria-expanded', String(Boolean(tc.expanded)));
-
-      const icon = document.createElement('span');
-      icon.className = `tool-row-icon status-${tc.status}`;
-      if (tc.status === 'running') {
-        const spin = document.createElement('span');
-        spin.className = 'agw-spinner agw-spinner-sm';
-        icon.appendChild(spin);
-      } else {
-        icon.textContent = toolRowIcon(tc.status);
-      }
-      rowBtn.appendChild(icon);
-
-      const textSpan = document.createElement('span');
-      textSpan.className = 'tool-row-summary';
-      textSpan.textContent = tc.summary || tc.name;
-      rowBtn.appendChild(textSpan);
-
-      if (tc.resultPreview) {
-        const metaSpan = document.createElement('span');
-        metaSpan.className = 'tool-row-meta';
-        metaSpan.textContent = tc.resultPreview;
-        rowBtn.appendChild(metaSpan);
-      }
-
-      rowBtn.addEventListener('click', () => {
-        tc.expanded = !tc.expanded;
-        renderMessages();
-      });
-
-      wrap.appendChild(rowBtn);
-
-      if (tc.expanded) {
-        const extra = document.createElement('div');
-        extra.className = 'tool-row-details';
-
-        if (tc.resultPreview) {
-          const resultLine = document.createElement('div');
-          resultLine.className = 'tool-result-preview';
-          resultLine.textContent = tc.resultPreview;
-          extra.appendChild(resultLine);
-        }
-
-        const previewEl = renderToolPreviewBlocks(tc);
-        if (previewEl) {
-          extra.appendChild(previewEl);
-        }
-
-        wrap.appendChild(extra);
-      }
-
-      timeline.appendChild(wrap);
-    }
-
     details.appendChild(timeline);
+
+    const refs = {
+      msg,
+      summaryEl,
+      chevron,
+      indicator: 'none',
+      indicatorEl: null,
+      titleSpan,
+      errPill: null,
+      timeline,
+      rowsById: new Map()
+    };
+    toolGroupRefs.set(details, refs);
+
+    details.addEventListener('toggle', () => {
+      const current = toolGroupRefs.get(details);
+      if (current && current.msg) {
+        current.msg.toolsExpanded = details.open;
+      }
+    });
+
+    patchToolGroupElement(
+      details,
+      msg,
+      groupTools,
+      isActiveAssistant,
+      hasPendingApproval
+    );
     return details;
   }
 
-  function createToolApprovalCardElement(tc) {
+  function patchToolGroupElement(
+    details,
+    msg,
+    groupTools,
+    isActiveAssistant,
+    hasPendingApproval
+  ) {
+    const refs = toolGroupRefs.get(details);
+    if (!refs) {
+      return;
+    }
+    refs.msg = msg;
+
+    const summaryInfo = summarizeToolGroup(
+      groupTools,
+      isActiveAssistant,
+      hasPendingApproval
+    );
+
+    if (refs.indicator !== summaryInfo.indicator) {
+      refs.indicator = summaryInfo.indicator;
+      if (summaryInfo.indicator === 'spinner') {
+        const spinner = document.createElement('span');
+        spinner.className = 'agw-spinner';
+        refs.indicatorEl = spinner;
+      } else if (summaryInfo.indicator === 'wait') {
+        const waitDot = document.createElement('span');
+        waitDot.className = 'status-dot-wait';
+        refs.indicatorEl = waitDot;
+      } else {
+        refs.indicatorEl = null;
+      }
+    }
+
+    if (refs.titleSpan.textContent !== summaryInfo.title) {
+      refs.titleSpan.textContent = summaryInfo.title;
+    }
+
+    if (summaryInfo.errors > 0) {
+      if (!refs.errPill) {
+        refs.errPill = document.createElement('span');
+        refs.errPill.className = 'tool-group-errors';
+      }
+      const errText = `${summaryInfo.errors} failed`;
+      if (refs.errPill.textContent !== errText) {
+        refs.errPill.textContent = errText;
+      }
+    } else {
+      refs.errPill = null;
+    }
+
+    const desiredSummaryChildren = [refs.chevron];
+    if (refs.indicatorEl) {
+      desiredSummaryChildren.push(refs.indicatorEl);
+    }
+    desiredSummaryChildren.push(refs.titleSpan);
+    if (refs.errPill) {
+      desiredSummaryChildren.push(refs.errPill);
+    }
+    reconcileOrderedChildren(refs.summaryEl, desiredSummaryChildren);
+
+    const desiredWraps = [];
+    const activeKeys = new Set();
+    groupTools.forEach((tc, idx) => {
+      const key = tc.toolCallId || `tool-${idx}`;
+      activeKeys.add(key);
+      let wrap = refs.rowsById.get(key);
+      if (wrap) {
+        patchToolRowElement(wrap, tc);
+      } else {
+        wrap = createToolRowElement(tc, key);
+        refs.rowsById.set(key, wrap);
+      }
+      desiredWraps.push(wrap);
+    });
+    for (const key of refs.rowsById.keys()) {
+      if (!activeKeys.has(key)) {
+        refs.rowsById.delete(key);
+      }
+    }
+    reconcileOrderedChildren(refs.timeline, desiredWraps);
+  }
+
+  function createSubagentCardElement(tc, key) {
+    const details = document.createElement('details');
+    details.className = 'subagent-card';
+    details.dataset.toolCallId = key;
+    details.open = Boolean(tc.subagentExpanded);
+
+    const summaryEl = document.createElement('summary');
+    summaryEl.className = 'subagent-card-summary';
+
+    const statusWrap = document.createElement('span');
+    statusWrap.className = 'subagent-status-icon';
+    summaryEl.appendChild(statusWrap);
+
+    const roleSpan = document.createElement('span');
+    roleSpan.className = 'subagent-role';
+    summaryEl.appendChild(roleSpan);
+
+    const modePill = document.createElement('span');
+    modePill.className = 'subagent-mode-pill';
+    summaryEl.appendChild(modePill);
+
+    const liveMeta = document.createElement('span');
+    liveMeta.className = 'subagent-summary-meta';
+    summaryEl.appendChild(liveMeta);
+
+    details.appendChild(summaryEl);
+
+    const bodyEl = document.createElement('div');
+    bodyEl.className = 'subagent-card-body';
+    details.appendChild(bodyEl);
+
+    const refs = {
+      tc,
+      summaryEl,
+      statusWrap,
+      statusKey: null,
+      roleSpan,
+      modePill,
+      liveMeta,
+      bodyEl,
+      metaRow: null,
+      promptBox: null,
+      lastPrompt: null,
+      nestedList: null,
+      nestedRowsById: new Map(),
+      outputWrap: null,
+      lastSummaryText: null
+    };
+    subagentCardRefs.set(details, refs);
+
+    details.addEventListener('toggle', () => {
+      const current = subagentCardRefs.get(details);
+      if (current && current.tc) {
+        current.tc.subagentExpanded = details.open;
+      }
+    });
+
+    patchSubagentCardElement(details, tc);
+    return details;
+  }
+
+  function patchSubagentCardElement(details, tc) {
+    const refs = subagentCardRefs.get(details);
+    if (!refs) {
+      return;
+    }
+    refs.tc = tc;
+    const sub = tc.subagent;
+    const nestedTools = Array.isArray(sub.toolCalls) ? sub.toolCalls : [];
+    const hasNestedApproval = nestedTools.some(
+      (child) => child.status === 'awaiting_approval'
+    );
+    const runningChild = nestedTools.find((child) => child.status === 'running');
+
+    const nextStatusKey = hasNestedApproval ? 'approval' : tc.status;
+    refs.statusWrap.className = `subagent-status-icon status-${tc.status}`;
+    if (refs.statusKey !== nextStatusKey) {
+      refs.statusKey = nextStatusKey;
+      refs.statusWrap.textContent = '';
+      if (hasNestedApproval) {
+        const waitDot = document.createElement('span');
+        waitDot.className = 'status-dot-wait';
+        refs.statusWrap.appendChild(waitDot);
+      } else if (tc.status === 'running') {
+        const spin = document.createElement('span');
+        spin.className = 'agw-spinner agw-spinner-sm';
+        refs.statusWrap.appendChild(spin);
+      } else {
+        refs.statusWrap.textContent = toolRowIcon(tc.status);
+      }
+    }
+
+    const roleText = sub.role || tc.summary || 'Subagent';
+    if (refs.roleSpan.textContent !== roleText) {
+      refs.roleSpan.textContent = roleText;
+      refs.roleSpan.title = roleText;
+    }
+
+    const isWrite = sub.mode === 'write';
+    const modeClass = `subagent-mode-pill mode-${isWrite ? 'write' : 'read-only'}`;
+    const modeText = isWrite ? 'write' : 'read-only';
+    if (refs.modePill.className !== modeClass) {
+      refs.modePill.className = modeClass;
+    }
+    if (refs.modePill.textContent !== modeText) {
+      refs.modePill.textContent = modeText;
+    }
+
+    let liveMetaText;
+    if (hasNestedApproval) {
+      liveMetaText = 'Needs approval';
+    } else if (tc.status === 'running') {
+      const stepPart =
+        sub.currentStep > 0
+          ? `Step ${sub.currentStep}${sub.maxSteps > 0 ? `/${sub.maxSteps}` : ''}`
+          : 'Starting';
+      liveMetaText = runningChild
+        ? `${stepPart} · ${runningChild.summary || runningChild.name}`
+        : stepPart;
+    } else if (tc.resultPreview) {
+      liveMetaText = tc.resultPreview;
+    } else {
+      const count = nestedTools.length;
+      liveMetaText = `${count} ${count === 1 ? 'tool' : 'tools'}`;
+    }
+    if (refs.liveMeta.textContent !== liveMetaText) {
+      refs.liveMeta.textContent = liveMetaText;
+      refs.liveMeta.title = liveMetaText;
+    }
+
+    const desiredBodyChildren = [];
+
+    const metaParts = [];
+    if (sub.model) {
+      metaParts.push(`Model: ${sub.model}`);
+    }
+    if (sub.skill) {
+      metaParts.push(`Skill: /${sub.skill}`);
+    }
+    if (sub.currentStep > 0) {
+      metaParts.push(
+        `Steps: ${sub.currentStep}${sub.maxSteps > 0 ? `/${sub.maxSteps}` : ''}`
+      );
+    }
+    const metaText = metaParts.join(' · ');
+    if (metaText) {
+      if (!refs.metaRow) {
+        refs.metaRow = document.createElement('div');
+        refs.metaRow.className = 'subagent-meta';
+      }
+      if (refs.metaRow.textContent !== metaText) {
+        refs.metaRow.textContent = metaText;
+      }
+      desiredBodyChildren.push(refs.metaRow);
+    }
+
+    if (sub.prompt) {
+      if (!refs.promptBox) {
+        refs.promptBox = document.createElement('div');
+        refs.promptBox.className = 'subagent-prompt scroller';
+      }
+      if (sub.prompt !== refs.lastPrompt) {
+        const prevScrollTop = refs.promptBox.scrollTop;
+        refs.promptBox.textContent = sub.prompt;
+        refs.promptBox.scrollTop = prevScrollTop;
+        refs.lastPrompt = sub.prompt;
+      }
+      desiredBodyChildren.push(refs.promptBox);
+    }
+
+    if (nestedTools.length > 0) {
+      if (!refs.nestedList) {
+        refs.nestedList = document.createElement('div');
+        refs.nestedList.className = 'subagent-nested-tools';
+      }
+      const desiredNestedWraps = [];
+      const activeChildKeys = new Set();
+      nestedTools.forEach((child, idx) => {
+        const childKey = child.toolCallId || `nested-${idx}`;
+        activeChildKeys.add(childKey);
+        let wrap = refs.nestedRowsById.get(childKey);
+        if (wrap) {
+          patchToolRowElement(wrap, child);
+        } else {
+          wrap = createToolRowElement(child, childKey);
+          refs.nestedRowsById.set(childKey, wrap);
+        }
+        desiredNestedWraps.push(wrap);
+      });
+      for (const childKey of refs.nestedRowsById.keys()) {
+        if (!activeChildKeys.has(childKey)) {
+          refs.nestedRowsById.delete(childKey);
+        }
+      }
+      reconcileOrderedChildren(refs.nestedList, desiredNestedWraps);
+      desiredBodyChildren.push(refs.nestedList);
+    }
+
+    if (sub.summaryText) {
+      if (!refs.outputWrap) {
+        refs.outputWrap = document.createElement('div');
+        refs.outputWrap.className = 'subagent-summary-output message-body scroller';
+      }
+      if (sub.summaryText !== refs.lastSummaryText) {
+        const prevScrollTop = refs.outputWrap.scrollTop;
+        refs.outputWrap.textContent = '';
+        refs.outputWrap.appendChild(renderMarkdownToFragment(sub.summaryText));
+        refs.outputWrap.scrollTop = prevScrollTop;
+        refs.lastSummaryText = sub.summaryText;
+      }
+      desiredBodyChildren.push(refs.outputWrap);
+    }
+
+    reconcileOrderedChildren(refs.bodyEl, desiredBodyChildren);
+  }
+
+  function createSubagentGroupElement(subagentTools) {
+    const group = document.createElement('div');
+    group.className = 'subagent-group';
+    group.setAttribute('aria-label', 'Subagents');
+
+    subagentGroupRefs.set(group, {
+      cardsById: new Map()
+    });
+
+    patchSubagentGroupElement(group, subagentTools);
+    return group;
+  }
+
+  function patchSubagentGroupElement(group, subagentTools) {
+    const refs = subagentGroupRefs.get(group);
+    if (!refs) {
+      return;
+    }
+
+    const desiredCards = [];
+    const activeKeys = new Set();
+    subagentTools.forEach((tc, idx) => {
+      const key = tc.toolCallId || `subagent-${idx}`;
+      activeKeys.add(key);
+      let card = refs.cardsById.get(key);
+      if (card) {
+        patchSubagentCardElement(card, tc);
+      } else {
+        card = createSubagentCardElement(tc, key);
+        refs.cardsById.set(key, card);
+      }
+      desiredCards.push(card);
+    });
+    for (const key of refs.cardsById.keys()) {
+      if (!activeKeys.has(key)) {
+        refs.cardsById.delete(key);
+      }
+    }
+    reconcileOrderedChildren(group, desiredCards);
+  }
+
+  function createToolApprovalCardElement(tc, subagentRole, key) {
     const card = document.createElement('div');
     card.className = 'tool-approval-card';
+    if (key) {
+      card.dataset.approvalKey = key;
+    }
 
     const header = document.createElement('div');
     header.className = 'tool-card-header';
 
     const summary = document.createElement('span');
     summary.className = 'tool-summary';
-    summary.textContent = tc.summary || tc.name;
     header.appendChild(summary);
 
     const badge = document.createElement('span');
@@ -1637,272 +2108,558 @@
 
     card.appendChild(header);
 
-    const previewEl = renderToolPreviewBlocks(tc);
-    if (previewEl) {
-      const details = document.createElement('details');
-      details.className = 'tool-details';
-      details.open = tc.argsExpanded !== false;
-      details.addEventListener('toggle', () => {
-        tc.argsExpanded = details.open;
-      });
-      const summaryEl = document.createElement('summary');
-      summaryEl.textContent = `Arguments (${tc.name})`;
-      details.appendChild(summaryEl);
-      details.appendChild(previewEl);
-      card.appendChild(details);
-    }
+    const refs = {
+      tc,
+      header,
+      summary,
+      subBadge: null,
+      badge,
+      details: null,
+      detailsSummary: null,
+      previewEl: null,
+      previewSig: null,
+      bar: null,
+      diffBtn: null,
+      approveBtn: null,
+      rejectBtn: null
+    };
+    approvalCardRefs.set(card, refs);
 
-    if (tc.approvalId) {
-      const bar = document.createElement('div');
-      bar.className = 'tool-approval-bar';
-
-      if (tc.canPreviewDiff) {
-        const diffBtn = document.createElement('button');
-        diffBtn.type = 'button';
-        diffBtn.className = 'secondary-btn';
-        diffBtn.textContent = 'Preview Diff';
-        diffBtn.addEventListener('click', () => {
-          vscode.postMessage({
-            type: 'previewToolDiff',
-            approvalId: tc.approvalId
-          });
-        });
-        bar.appendChild(diffBtn);
-      }
-
-      const approveBtn = document.createElement('button');
-      approveBtn.type = 'button';
-      approveBtn.className = 'primary-btn';
-      approveBtn.textContent = 'Approve';
-
-      const rejectBtn = document.createElement('button');
-      rejectBtn.type = 'button';
-      rejectBtn.className = 'secondary-btn';
-      rejectBtn.textContent = 'Reject';
-
-      const decide = (approved) => {
-        approveBtn.disabled = true;
-        rejectBtn.disabled = true;
-        vscode.postMessage({
-          type: 'toolApprovalResponse',
-          approvalId: tc.approvalId,
-          approved
-        });
-      };
-
-      approveBtn.addEventListener('click', () => decide(true));
-      rejectBtn.addEventListener('click', () => decide(false));
-
-      bar.appendChild(approveBtn);
-      bar.appendChild(rejectBtn);
-      card.appendChild(bar);
-    }
-
+    patchToolApprovalCardElement(card, tc, subagentRole);
     return card;
   }
 
-  function renderMessages() {
-    const stickToBottom = isNearBottom(messagesList);
-    messagesList.textContent = '';
+  function patchToolApprovalCardElement(card, tc, subagentRole) {
+    const refs = approvalCardRefs.get(card);
+    if (!refs) {
+      return;
+    }
+    refs.tc = tc;
 
-    if (!state.messages.length) {
-      updateEmptyHistoryButton();
-      messagesList.appendChild(emptyState);
+    const summaryText = tc.summary || tc.name;
+    if (refs.summary.textContent !== summaryText) {
+      refs.summary.textContent = summaryText;
+      refs.summary.title = summaryText;
+    }
+
+    const desiredHeaderChildren = [refs.summary];
+    if (subagentRole) {
+      if (!refs.subBadge) {
+        refs.subBadge = document.createElement('span');
+        refs.subBadge.className = 'tool-approval-subagent-badge';
+      }
+      const badgeText = `Subagent · ${subagentRole}`;
+      if (refs.subBadge.textContent !== badgeText) {
+        refs.subBadge.textContent = badgeText;
+        refs.subBadge.title = badgeText;
+      }
+      desiredHeaderChildren.push(refs.subBadge);
+    } else {
+      refs.subBadge = null;
+    }
+    desiredHeaderChildren.push(refs.badge);
+    reconcileOrderedChildren(refs.header, desiredHeaderChildren);
+
+    const desiredCardChildren = [refs.header];
+
+    const nextPreviewSig = getToolPreviewSignature(tc);
+    if (nextPreviewSig !== refs.previewSig) {
+      refs.previewSig = nextPreviewSig;
+      refs.previewEl = renderToolPreviewBlocks(tc);
+      if (refs.details && refs.previewEl) {
+        reconcileOrderedChildren(refs.details, [refs.detailsSummary, refs.previewEl]);
+      }
+    }
+
+    if (refs.previewEl) {
+      if (!refs.details) {
+        refs.details = document.createElement('details');
+        refs.details.className = 'tool-details';
+        refs.details.open = tc.argsExpanded !== false;
+        refs.details.addEventListener('toggle', () => {
+          const current = approvalCardRefs.get(card);
+          if (current && current.tc) {
+            current.tc.argsExpanded = refs.details.open;
+          }
+        });
+        refs.detailsSummary = document.createElement('summary');
+        refs.details.appendChild(refs.detailsSummary);
+        refs.details.appendChild(refs.previewEl);
+      }
+      const detailsLabel = `Arguments (${tc.name})`;
+      if (refs.detailsSummary.textContent !== detailsLabel) {
+        refs.detailsSummary.textContent = detailsLabel;
+      }
+      desiredCardChildren.push(refs.details);
+    } else {
+      refs.details = null;
+      refs.detailsSummary = null;
+    }
+
+    if (tc.approvalId) {
+      if (!refs.bar) {
+        refs.bar = document.createElement('div');
+        refs.bar.className = 'tool-approval-bar';
+
+        refs.approveBtn = document.createElement('button');
+        refs.approveBtn.type = 'button';
+        refs.approveBtn.className = 'primary-btn';
+        refs.approveBtn.textContent = 'Approve';
+
+        refs.rejectBtn = document.createElement('button');
+        refs.rejectBtn.type = 'button';
+        refs.rejectBtn.className = 'secondary-btn';
+        refs.rejectBtn.textContent = 'Reject';
+
+        const decide = (approved) => {
+          const current = approvalCardRefs.get(card);
+          if (!current || !current.tc || current.tc.approvalSubmitted) {
+            return;
+          }
+          current.tc.approvalSubmitted = true;
+          refs.approveBtn.disabled = true;
+          refs.rejectBtn.disabled = true;
+          vscode.postMessage({
+            type: 'toolApprovalResponse',
+            approvalId: current.tc.approvalId,
+            approved
+          });
+        };
+
+        refs.approveBtn.addEventListener('click', () => decide(true));
+        refs.rejectBtn.addEventListener('click', () => decide(false));
+      }
+
+      const desiredBarChildren = [];
+      if (tc.canPreviewDiff) {
+        if (!refs.diffBtn) {
+          refs.diffBtn = document.createElement('button');
+          refs.diffBtn.type = 'button';
+          refs.diffBtn.className = 'secondary-btn';
+          refs.diffBtn.textContent = 'Preview Diff';
+          refs.diffBtn.addEventListener('click', () => {
+            const current = approvalCardRefs.get(card);
+            if (!current || !current.tc || !current.tc.approvalId) {
+              return;
+            }
+            vscode.postMessage({
+              type: 'previewToolDiff',
+              approvalId: current.tc.approvalId
+            });
+          });
+        }
+        desiredBarChildren.push(refs.diffBtn);
+      }
+
+      const alreadySubmitted = Boolean(tc.approvalSubmitted);
+      refs.approveBtn.disabled = alreadySubmitted;
+      refs.rejectBtn.disabled = alreadySubmitted;
+
+      desiredBarChildren.push(refs.approveBtn, refs.rejectBtn);
+      reconcileOrderedChildren(refs.bar, desiredBarChildren);
+      desiredCardChildren.push(refs.bar);
+    }
+
+    reconcileOrderedChildren(card, desiredCardChildren);
+  }
+
+  function createToolApprovalListElement(pendingApprovals) {
+    const list = document.createElement('div');
+    list.className = 'tool-approval-list';
+    approvalListRefs.set(list, {
+      cardsByKey: new Map()
+    });
+    patchToolApprovalListElement(list, pendingApprovals);
+    return list;
+  }
+
+  function patchToolApprovalListElement(list, pendingApprovals) {
+    const refs = approvalListRefs.get(list);
+    if (!refs) {
+      return;
+    }
+    const desiredCards = [];
+    const activeKeys = new Set();
+    pendingApprovals.forEach((item, idx) => {
+      const key = item.tc.approvalId || item.tc.toolCallId || `approval-${idx}`;
+      activeKeys.add(key);
+      let card = refs.cardsByKey.get(key);
+      if (card) {
+        patchToolApprovalCardElement(card, item.tc, item.subagentRole);
+      } else {
+        card = createToolApprovalCardElement(item.tc, item.subagentRole, key);
+        refs.cardsByKey.set(key, card);
+      }
+      desiredCards.push(card);
+    });
+    for (const key of refs.cardsByKey.keys()) {
+      if (!activeKeys.has(key)) {
+        refs.cardsByKey.delete(key);
+      }
+    }
+    reconcileOrderedChildren(list, desiredCards);
+  }
+
+  function createMessageArticleElement(msg, index) {
+    const article = document.createElement('article');
+    article.dataset.messageIndex = String(index);
+
+    const header = document.createElement('div');
+    header.className = 'message-header';
+
+    const roleSpan = document.createElement('span');
+    roleSpan.className = 'message-role';
+    header.appendChild(roleSpan);
+
+    article.appendChild(header);
+
+    articleRefs.set(article, {
+      msg,
+      rev: -1,
+      wasActive: false,
+      wasStreaming: false,
+      header,
+      roleSpan,
+      stepBadge: null,
+      stepBadgeSig: null,
+      attInfo: null,
+      attSig: null,
+      skillsRow: null,
+      skillsSig: null,
+      reasoningDetails: null,
+      reasoningBody: null,
+      lastReasoning: null,
+      toolGroup: null,
+      subagentGroup: null,
+      approvalList: null,
+      body: null,
+      lastDisplayText: null,
+      activityBar: null,
+      activityText: null,
+      elapsedEl: null,
+      errorEl: null,
+      continueBar: null,
+      continueLabel: null,
+      continueBtn: null
+    });
+
+    return article;
+  }
+
+  function patchMessageArticleElement(article, msg, index, isActiveAssistant) {
+    const refs = articleRefs.get(article);
+    if (!refs) {
       return;
     }
 
-    for (const msg of state.messages) {
-      const isActiveAssistant =
-        state.streaming &&
-        msg === state.messages[state.messages.length - 1] &&
-        msg.role === 'assistant';
-      const pendingApprovals = (msg.toolCalls || []).filter(
-        (tc) => tc.status === 'awaiting_approval'
-      );
-      const groupTools = (msg.toolCalls || []).filter(
-        (tc) => tc.status !== 'awaiting_approval'
-      );
+    refs.msg = msg;
+    refs.rev = msg._rev || 0;
+    refs.wasActive = isActiveAssistant;
+    refs.wasStreaming = state.streaming;
+    article.dataset.messageIndex = String(index);
 
-      const article = document.createElement('article');
-      article.className = `message ${msg.role}${
-        isActiveAssistant ? ' is-streaming' : ''
-      }`;
+    const articleClass = `message ${msg.role}${
+      isActiveAssistant ? ' is-streaming' : ''
+    }`;
+    if (article.className !== articleClass) {
+      article.className = articleClass;
+    }
 
-      const header = document.createElement('div');
-      header.className = 'message-header';
+    const pendingApprovals = [];
+    for (const tc of msg.toolCalls || []) {
+      if (tc.status === 'awaiting_approval') {
+        pendingApprovals.push({ tc, subagentRole: null });
+      }
+      if (tc.subagent && Array.isArray(tc.subagent.toolCalls)) {
+        for (const childTc of tc.subagent.toolCalls) {
+          if (childTc.status === 'awaiting_approval') {
+            pendingApprovals.push({
+              tc: childTc,
+              subagentRole: tc.subagent.role || 'Subagent'
+            });
+          }
+        }
+      }
+    }
+    const subagentTools = (msg.toolCalls || []).filter(
+      (tc) => tc.name === 'run_subagent' && tc.subagent
+    );
+    const runningSubagents = subagentTools.filter(
+      (tc) => tc.status === 'running'
+    );
+    const groupTools = (msg.toolCalls || []).filter(
+      (tc) =>
+        tc.status !== 'awaiting_approval' &&
+        !(tc.name === 'run_subagent' && tc.subagent)
+    );
 
-      const roleSpan = document.createElement('span');
-      roleSpan.className = 'message-role';
-      roleSpan.textContent =
-        msg.role === 'user' ? 'You' : msg.model ? msg.model : 'Assistant';
-      header.appendChild(roleSpan);
+    const roleLabel =
+      msg.role === 'user' ? 'You' : msg.model ? msg.model : 'Assistant';
+    if (refs.roleSpan.textContent !== roleLabel) {
+      refs.roleSpan.textContent = roleLabel;
+    }
 
-      if (isActiveAssistant) {
-        const stepBadge = document.createElement('span');
-        stepBadge.className = 'step-badge';
+    const desiredHeaderChildren = [refs.roleSpan];
+    if (isActiveAssistant) {
+      if (!refs.stepBadge) {
+        refs.stepBadge = document.createElement('span');
+        refs.stepBadge.className = 'step-badge';
+      }
+      let nextStepSig;
+      if (pendingApprovals.length > 0) {
+        nextStepSig = 'wait:Awaiting approval';
+      } else {
+        let stepLabel = 'Working';
+        if (msg.currentStep > 0) {
+          stepLabel =
+            msg.maxSteps > 0
+              ? `Step ${msg.currentStep}/${msg.maxSteps}`
+              : `Step ${msg.currentStep}`;
+        }
+        nextStepSig = `spin:${stepLabel}`;
+      }
+      if (refs.stepBadgeSig !== nextStepSig) {
+        refs.stepBadgeSig = nextStepSig;
+        refs.stepBadge.textContent = '';
         if (pendingApprovals.length > 0) {
           const waitDot = document.createElement('span');
           waitDot.className = 'status-dot-wait';
-          stepBadge.appendChild(waitDot);
-          stepBadge.appendChild(document.createTextNode('Awaiting approval'));
+          refs.stepBadge.appendChild(waitDot);
+          refs.stepBadge.appendChild(document.createTextNode('Awaiting approval'));
         } else {
           const spin = document.createElement('span');
           spin.className = 'agw-spinner agw-spinner-sm';
-          stepBadge.appendChild(spin);
-          let stepLabel = 'Working';
-          if (msg.currentStep > 0) {
-            stepLabel =
-              msg.maxSteps > 0
-                ? `Step ${msg.currentStep}/${msg.maxSteps}`
-                : `Step ${msg.currentStep}`;
-          }
-          stepBadge.appendChild(document.createTextNode(stepLabel));
+          refs.stepBadge.appendChild(spin);
+          refs.stepBadge.appendChild(
+            document.createTextNode(nextStepSig.slice(5))
+          );
         }
-        header.appendChild(stepBadge);
       }
+      desiredHeaderChildren.push(refs.stepBadge);
+    }
 
-      if (msg.attachments && msg.attachments.length) {
-        const attInfo = document.createElement('span');
-        attInfo.textContent = msg.attachments.map((a) => a.label).join(', ');
-        header.appendChild(attInfo);
+    if (msg.attachments && msg.attachments.length) {
+      const attText = msg.attachments.map((a) => a.label).join(', ');
+      if (!refs.attInfo) {
+        refs.attInfo = document.createElement('span');
       }
+      if (refs.attSig !== attText) {
+        refs.attSig = attText;
+        refs.attInfo.textContent = attText;
+      }
+      desiredHeaderChildren.push(refs.attInfo);
+    }
 
-      article.appendChild(header);
+    reconcileOrderedChildren(refs.header, desiredHeaderChildren);
 
-      if (msg.skills && msg.skills.length) {
-        const skillsRow = document.createElement('div');
-        skillsRow.className = 'message-skills-row';
+    const desiredArticleChildren = [refs.header];
+
+    if (msg.skills && msg.skills.length) {
+      const skillsSig = msg.skills
+        .map((sk) => `${sk.name}\0${sk.scope}`)
+        .join('\x01');
+      if (!refs.skillsRow) {
+        refs.skillsRow = document.createElement('div');
+        refs.skillsRow.className = 'message-skills-row';
+      }
+      if (refs.skillsSig !== skillsSig) {
+        refs.skillsSig = skillsSig;
+        refs.skillsRow.textContent = '';
         for (const sk of msg.skills) {
           const tag = document.createElement('span');
           tag.className = 'message-skill-tag';
           tag.textContent = `⚡ ${sk.name} (${sk.scope})`;
-          skillsRow.appendChild(tag);
+          refs.skillsRow.appendChild(tag);
         }
-        article.appendChild(skillsRow);
       }
+      desiredArticleChildren.push(refs.skillsRow);
+    }
 
-      if (msg.reasoning) {
-        const details = document.createElement('details');
-        details.className = 'reasoning-details';
-        details.open = Boolean(msg.reasoningExpanded);
-        details.addEventListener('toggle', () => {
-          msg.reasoningExpanded = details.open;
+    if (msg.reasoning) {
+      if (!refs.reasoningDetails) {
+        refs.reasoningDetails = document.createElement('details');
+        refs.reasoningDetails.className = 'reasoning-details';
+        refs.reasoningDetails.open = Boolean(msg.reasoningExpanded);
+        refs.reasoningDetails.addEventListener('toggle', () => {
+          const current = articleRefs.get(article);
+          if (current && current.msg) {
+            current.msg.reasoningExpanded = refs.reasoningDetails.open;
+          }
         });
 
         const summary = document.createElement('summary');
         summary.textContent = 'Thought';
-        details.appendChild(summary);
+        refs.reasoningDetails.appendChild(summary);
 
-        const rBody = document.createElement('div');
-        rBody.className = 'reasoning-body';
-        rBody.textContent = msg.reasoning;
-        details.appendChild(rBody);
-
-        article.appendChild(details);
+        refs.reasoningBody = document.createElement('div');
+        refs.reasoningBody.className = 'reasoning-body';
+        refs.reasoningDetails.appendChild(refs.reasoningBody);
       }
+      if (msg.reasoning !== refs.lastReasoning) {
+        refs.lastReasoning = msg.reasoning;
+        refs.reasoningBody.textContent = msg.reasoning;
+      }
+      desiredArticleChildren.push(refs.reasoningDetails);
+    }
 
-      if (msg.toolCalls && msg.toolCalls.length > 0) {
-        if (groupTools.length > 0) {
-          article.appendChild(
-            createToolGroupElement(
-              msg,
-              groupTools,
-              isActiveAssistant,
-              pendingApprovals.length > 0
-            )
+    if (msg.toolCalls && msg.toolCalls.length > 0) {
+      if (groupTools.length > 0) {
+        const showGroupWorkingSpinner =
+          isActiveAssistant && runningSubagents.length === 0;
+        if (!refs.toolGroup) {
+          refs.toolGroup = createToolGroupElement(
+            msg,
+            groupTools,
+            showGroupWorkingSpinner,
+            pendingApprovals.length > 0
+          );
+        } else {
+          patchToolGroupElement(
+            refs.toolGroup,
+            msg,
+            groupTools,
+            showGroupWorkingSpinner,
+            pendingApprovals.length > 0
           );
         }
-
-        if (pendingApprovals.length > 0) {
-          const approvalList = document.createElement('div');
-          approvalList.className = 'tool-approval-list';
-          for (const tc of pendingApprovals) {
-            approvalList.appendChild(createToolApprovalCardElement(tc));
-          }
-          article.appendChild(approvalList);
-        }
+        desiredArticleChildren.push(refs.toolGroup);
       }
 
-      const body = document.createElement('div');
-      body.className = 'message-body';
-      if (msg.role === 'user') {
-        const p = document.createElement('p');
-        p.style.whiteSpace = 'pre-wrap';
-        p.textContent = msg.displayText;
-        body.appendChild(p);
+      if (subagentTools.length > 0) {
+        if (!refs.subagentGroup) {
+          refs.subagentGroup = createSubagentGroupElement(subagentTools);
+        } else {
+          patchSubagentGroupElement(refs.subagentGroup, subagentTools);
+        }
+        desiredArticleChildren.push(refs.subagentGroup);
+      }
+
+      if (pendingApprovals.length > 0) {
+        if (!refs.approvalList) {
+          refs.approvalList = createToolApprovalListElement(pendingApprovals);
+        } else {
+          patchToolApprovalListElement(refs.approvalList, pendingApprovals);
+        }
+        desiredArticleChildren.push(refs.approvalList);
+      }
+    }
+
+    const hasBodyContent = msg.role === 'user' || Boolean(msg.displayText);
+    if (hasBodyContent) {
+      if (!refs.body) {
+        refs.body = document.createElement('div');
+        refs.body.className = 'message-body';
+      }
+      const nextText = String(msg.displayText || '');
+      if (nextText !== refs.lastDisplayText) {
+        refs.lastDisplayText = nextText;
+        refs.body.textContent = '';
+        if (msg.role === 'user') {
+          const p = document.createElement('p');
+          p.style.whiteSpace = 'pre-wrap';
+          p.textContent = nextText;
+          refs.body.appendChild(p);
+        } else if (nextText) {
+          refs.body.appendChild(renderMarkdownToFragment(nextText));
+        }
+      }
+      if (refs.body.childNodes.length > 0) {
+        desiredArticleChildren.push(refs.body);
+      }
+    }
+
+    if (isActiveAssistant && pendingApprovals.length === 0) {
+      const runningTool = groupTools.find((tc) => tc.status === 'running');
+      let statusText = 'Thinking…';
+      if (runningSubagents.length > 1) {
+        const roles = runningSubagents
+          .map((tc) => tc.subagent?.role || tc.summary || 'Subagent')
+          .join(', ');
+        statusText = `Running ${runningSubagents.length} subagents in parallel (${roles})…`;
+      } else if (runningSubagents.length === 1) {
+        const sub = runningSubagents[0].subagent;
+        const stepInfo =
+          sub && sub.currentStep > 0
+            ? ` (Step ${sub.currentStep}${sub.maxSteps > 0 ? `/${sub.maxSteps}` : ''})`
+            : '';
+        statusText = `Running subagent: ${sub?.role || runningSubagents[0].summary}${stepInfo}…`;
+      } else if (runningTool) {
+        statusText = `Running: ${runningTool.summary || runningTool.name}…`;
+      } else if (msg.toolCalls && msg.toolCalls.length > 0) {
+        const stepInfo =
+          msg.currentStep > 0
+            ? ` (Step ${msg.currentStep}${msg.maxSteps > 0 ? `/${msg.maxSteps}` : ''})`
+            : '';
+        statusText = `Thinking next step${stepInfo}…`;
       } else if (msg.displayText) {
-        body.appendChild(renderMarkdownToFragment(msg.displayText));
-      }
-      if (body.childNodes.length > 0) {
-        article.appendChild(body);
+        statusText = 'Streaming response…';
       }
 
-      if (isActiveAssistant && pendingApprovals.length === 0) {
-        const runningTool = groupTools.find((tc) => tc.status === 'running');
-        let statusText = 'Thinking…';
-        if (runningTool) {
-          statusText = `Running: ${runningTool.summary || runningTool.name}…`;
-        } else if (msg.toolCalls && msg.toolCalls.length > 0) {
-          const stepInfo =
-            msg.currentStep > 0
-              ? ` (Step ${msg.currentStep}${msg.maxSteps > 0 ? `/${msg.maxSteps}` : ''})`
-              : '';
-          statusText = `Thinking next step${stepInfo}…`;
-        } else if (msg.displayText) {
-          statusText = 'Streaming response…';
-        }
-
-        const activityBar = document.createElement('div');
-        activityBar.className = 'live-activity-bar';
+      if (!refs.activityBar) {
+        refs.activityBar = document.createElement('div');
+        refs.activityBar.className = 'live-activity-bar';
 
         const spin = document.createElement('span');
         spin.className = 'agw-spinner';
-        activityBar.appendChild(spin);
+        refs.activityBar.appendChild(spin);
 
-        const textEl = document.createElement('span');
-        textEl.className = 'live-activity-text';
-        textEl.textContent = statusText;
-        activityBar.appendChild(textEl);
+        refs.activityText = document.createElement('span');
+        refs.activityText.className = 'live-activity-text';
+        refs.activityBar.appendChild(refs.activityText);
 
-        const elapsedEl = document.createElement('span');
-        elapsedEl.id = 'live-elapsed';
-        elapsedEl.className = 'live-elapsed';
-        elapsedEl.textContent = formatElapsed(state.streamStartedAt);
-        activityBar.appendChild(elapsedEl);
-
-        article.appendChild(activityBar);
+        refs.elapsedEl = document.createElement('span');
+        refs.elapsedEl.id = 'live-elapsed';
+        refs.elapsedEl.className = 'live-elapsed';
+        refs.activityBar.appendChild(refs.elapsedEl);
       }
 
-      if (msg.error) {
-        const err = document.createElement('div');
-        err.className = 'message-error';
-        err.textContent = msg.error;
-        article.appendChild(err);
+      if (refs.activityText.textContent !== statusText) {
+        refs.activityText.textContent = statusText;
+      }
+      const elapsedText = formatElapsed(state.streamStartedAt);
+      if (refs.elapsedEl.textContent !== elapsedText) {
+        refs.elapsedEl.textContent = elapsedText;
       }
 
-      if (msg.stepLimit && !state.streaming) {
-        const bar = document.createElement('div');
-        bar.className = 'continue-bar';
+      desiredArticleChildren.push(refs.activityBar);
+    }
 
-        const label = document.createElement('span');
-        label.textContent = `Paused after ${msg.stepLimit.maxSteps} agent steps.`;
-        bar.appendChild(label);
+    if (msg.error) {
+      if (!refs.errorEl) {
+        refs.errorEl = document.createElement('div');
+        refs.errorEl.className = 'message-error';
+      }
+      if (refs.errorEl.textContent !== msg.error) {
+        refs.errorEl.textContent = msg.error;
+      }
+      desiredArticleChildren.push(refs.errorEl);
+    }
 
-        const continueBtn = document.createElement('button');
-        continueBtn.type = 'button';
-        continueBtn.className = 'primary-btn';
-        continueBtn.textContent = `Continue (+${msg.stepLimit.maxSteps} steps)`;
-        continueBtn.addEventListener('click', () => {
-          if (state.streaming) {
+    if (msg.stepLimit && !state.streaming) {
+      if (!refs.continueBar) {
+        refs.continueBar = document.createElement('div');
+        refs.continueBar.className = 'continue-bar';
+
+        refs.continueLabel = document.createElement('span');
+        refs.continueBar.appendChild(refs.continueLabel);
+
+        refs.continueBtn = document.createElement('button');
+        refs.continueBtn.type = 'button';
+        refs.continueBtn.className = 'primary-btn';
+        refs.continueBtn.addEventListener('click', () => {
+          const current = articleRefs.get(article);
+          const targetMsg = current?.msg;
+          if (!targetMsg || state.streaming) {
             return;
           }
-          const model = currentModelId() || msg.model;
+          const model = currentModelId() || targetMsg.model;
           if (!model) {
             showBanner('Select a model from the bottom bar or enter a custom model ID.', true);
             return;
           }
-          msg.stepLimit = undefined;
-          msg.error = '';
+          targetMsg.stepLimit = undefined;
+          targetMsg.error = '';
+          bumpMessageRev(targetMsg);
           const requestId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
           state.activeRequestId = requestId;
           setStreaming(true);
@@ -1916,11 +2673,87 @@
             autoApproveEdits: state.autoApproveEdits
           });
         });
-        bar.appendChild(continueBtn);
-        article.appendChild(bar);
+        refs.continueBar.appendChild(refs.continueBtn);
       }
 
-      messagesList.appendChild(article);
+      const labelText = `Paused after ${msg.stepLimit.maxSteps} agent steps.`;
+      if (refs.continueLabel.textContent !== labelText) {
+        refs.continueLabel.textContent = labelText;
+      }
+      const btnText = `Continue (+${msg.stepLimit.maxSteps} steps)`;
+      if (refs.continueBtn.textContent !== btnText) {
+        refs.continueBtn.textContent = btnText;
+      }
+      desiredArticleChildren.push(refs.continueBar);
+    }
+
+    reconcileOrderedChildren(article, desiredArticleChildren);
+  }
+
+  function renderMessages({ reset = false } = {}) {
+    const stickToBottom = isNearBottom(messagesList);
+
+    if (reset) {
+      messagesList.textContent = '';
+    }
+
+    if (!state.messages.length) {
+      updateEmptyHistoryButton();
+      if (
+        messagesList.childNodes.length !== 1 ||
+        messagesList.firstChild !== emptyState
+      ) {
+        messagesList.textContent = '';
+        messagesList.appendChild(emptyState);
+      }
+      return;
+    }
+
+    if (emptyState.parentNode === messagesList) {
+      messagesList.removeChild(emptyState);
+    }
+
+    const existingArticles = [...messagesList.children].filter(
+      (el) => el.tagName === 'ARTICLE'
+    );
+
+    while (existingArticles.length > state.messages.length) {
+      const stale = existingArticles.pop();
+      stale.remove();
+    }
+
+    for (let idx = 0; idx < state.messages.length; idx += 1) {
+      const msg = state.messages[idx];
+      const isActiveAssistant =
+        state.streaming &&
+        idx === state.messages.length - 1 &&
+        msg.role === 'assistant';
+      const existing = existingArticles[idx];
+      const refs = existing ? articleRefs.get(existing) : null;
+
+      if (!existing || !refs || refs.msg !== msg) {
+        const article = createMessageArticleElement(msg, idx);
+        if (existing) {
+          messagesList.replaceChild(article, existing);
+        } else {
+          messagesList.appendChild(article);
+        }
+        patchMessageArticleElement(article, msg, idx, isActiveAssistant);
+        continue;
+      }
+
+      const currentRev = msg._rev || 0;
+      const needsStepLimitToggle =
+        Boolean(msg.stepLimit) && refs.wasStreaming !== state.streaming;
+
+      if (
+        isActiveAssistant ||
+        refs.wasActive ||
+        refs.rev !== currentRev ||
+        needsStepLimitToggle
+      ) {
+        patchMessageArticleElement(existing, msg, idx, isActiveAssistant);
+      }
     }
 
     if (stickToBottom) {
@@ -2442,7 +3275,7 @@
     syncChatTitle('New Chat');
     showBanner('');
     renderAttachments();
-    renderMessages();
+    renderMessages({ reset: true });
   });
 
   function parseNumericInput(inputEl, fallback) {
@@ -2462,7 +3295,9 @@
       defaultModel: defaultModelInput.value.trim(),
       apiKey: apiKeyInput.value,
       maxAgentSteps: parseNumericInput(maxAgentStepsInput, 25),
-      commandTimeoutSeconds: parseNumericInput(commandTimeoutInput, 120)
+      commandTimeoutSeconds: parseNumericInput(commandTimeoutInput, 120),
+      maxParallelSubagents: parseNumericInput(maxParallelSubagentsInput, 3),
+      subagentMaxSteps: parseNumericInput(subagentMaxStepsInput, 12)
     });
     apiKeyInput.value = '';
   });
@@ -2475,7 +3310,9 @@
       defaultModel: defaultModelInput.value.trim(),
       clearApiKey: true,
       maxAgentSteps: parseNumericInput(maxAgentStepsInput, 25),
-      commandTimeoutSeconds: parseNumericInput(commandTimeoutInput, 120)
+      commandTimeoutSeconds: parseNumericInput(commandTimeoutInput, 120),
+      maxParallelSubagents: parseNumericInput(maxParallelSubagentsInput, 3),
+      subagentMaxSteps: parseNumericInput(subagentMaxStepsInput, 12)
     });
   });
 
@@ -2509,6 +3346,18 @@
         defaultModelInput.value = msg.settings.defaultModel || '';
         maxAgentStepsInput.value = String(msg.settings.maxAgentSteps ?? 25);
         commandTimeoutInput.value = String(msg.settings.commandTimeoutSeconds ?? 120);
+        maxParallelSubagentsInput.value = String(
+          msg.settings.maxParallelSubagents ?? 3
+        );
+        subagentMaxStepsInput.value = String(msg.settings.subagentMaxSteps ?? 12);
+        const subagentsDisabled = msg.settings.enableSubagents === false;
+        const disabledTooltip = subagentsDisabled
+          ? 'Subagents are disabled via VS Code setting aiGatewayChat.enableSubagents'
+          : '';
+        maxParallelSubagentsInput.disabled = subagentsDisabled;
+        subagentMaxStepsInput.disabled = subagentsDisabled;
+        maxParallelSubagentsInput.title = disabledTooltip;
+        subagentMaxStepsInput.title = disabledTooltip;
         state.defaultModel = msg.settings.defaultModel || '';
         apiKeyBadge.textContent = msg.hasApiKey ? 'Stored' : 'Not set';
         if (msg.type === 'settingsSaved') {
@@ -2589,7 +3438,7 @@
         syncChatTitle(session.title);
         showBanner('');
         renderAttachments();
-        renderMessages();
+        renderMessages({ reset: true });
         scrollToBottom(true);
         break;
       }
@@ -2604,7 +3453,7 @@
         setStreaming(false);
         syncChatTitle('New Chat');
         renderAttachments();
-        renderMessages();
+        renderMessages({ reset: true });
         break;
       }
 
@@ -2641,6 +3490,7 @@
           ) {
             active.displayText += active.displayText.endsWith('\n') ? '\n' : '\n\n';
           }
+          bumpMessageRev(active);
           scheduleRender();
         }
         break;
@@ -2656,6 +3506,7 @@
             stepsRun: msg.stepsRun,
             maxSteps: msg.maxSteps
           };
+          bumpMessageRev(active);
         }
         break;
       }
@@ -2667,6 +3518,7 @@
         const active = state.messages[state.messages.length - 1];
         if (active && active.role === 'assistant') {
           active.reasoning += msg.delta;
+          bumpMessageRev(active);
           scheduleRender();
         }
         break;
@@ -2679,6 +3531,7 @@
         const active = state.messages[state.messages.length - 1];
         if (active && active.role === 'assistant') {
           active.displayText += msg.delta;
+          bumpMessageRev(active);
           scheduleRender();
         }
         break;
@@ -2698,6 +3551,40 @@
         const existing = active.toolCalls.find(
           (item) => item.toolCallId === msg.toolCallId
         );
+        let mergedSubagent = msg.subagent;
+        if (mergedSubagent && existing?.subagent?.toolCalls) {
+          const prevByChildId = new Map(
+            existing.subagent.toolCalls.map((child) => [
+              child.toolCallId,
+              {
+                expanded: Boolean(child.expanded),
+                argsExpanded: child.argsExpanded,
+                approvalId: child.approvalId,
+                approvalSubmitted: Boolean(child.approvalSubmitted)
+              }
+            ])
+          );
+          mergedSubagent = {
+            ...mergedSubagent,
+            toolCalls: (mergedSubagent.toolCalls || []).map((child) => {
+              const prev = prevByChildId.get(child.toolCallId);
+              const keepSubmitted =
+                Boolean(prev?.approvalSubmitted) &&
+                child.status === 'awaiting_approval' &&
+                prev.approvalId === child.approvalId;
+              return {
+                ...child,
+                expanded: prev ? prev.expanded : Boolean(child.expanded),
+                argsExpanded: prev ? prev.argsExpanded : child.argsExpanded,
+                approvalSubmitted: keepSubmitted
+              };
+            })
+          };
+        }
+        const keepTopApprovalSubmitted =
+          Boolean(existing?.approvalSubmitted) &&
+          msg.status === 'awaiting_approval' &&
+          existing.approvalId === msg.approvalId;
         const payload = {
           toolCallId: msg.toolCallId,
           name: msg.name,
@@ -2707,15 +3594,29 @@
           status: msg.status,
           approvalId: msg.approvalId,
           canPreviewDiff: msg.canPreviewDiff,
-          resultPreview: msg.resultPreview
+          resultPreview: msg.resultPreview,
+          subagent: mergedSubagent,
+          approvalSubmitted: keepTopApprovalSubmitted
         };
         if (existing) {
           Object.assign(existing, payload);
         } else {
           active.toolCalls.push(payload);
         }
-        renderMessages();
-        scrollToBottom(false);
+        bumpMessageRev(active);
+        const hasPendingApproval =
+          msg.status === 'awaiting_approval' ||
+          Boolean(
+            mergedSubagent?.toolCalls?.some(
+              (child) => child.status === 'awaiting_approval'
+            )
+          );
+        if (hasPendingApproval) {
+          renderMessages();
+          scrollToBottom(false);
+        } else {
+          scheduleRender();
+        }
         break;
       }
 
@@ -2736,6 +3637,7 @@
         const active = state.messages[state.messages.length - 1];
         if (active && active.role === 'assistant') {
           active.error = msg.aborted ? 'Stopped by user.' : msg.error;
+          bumpMessageRev(active);
         }
         state.activeRequestId = null;
         setStreaming(false);

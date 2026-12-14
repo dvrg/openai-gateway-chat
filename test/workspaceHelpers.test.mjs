@@ -7,6 +7,8 @@ import {
   guessFilenameFromLanguage,
   normalizeCommandTimeoutSeconds,
   normalizeMaxAgentSteps,
+  normalizeMaxParallelSubagents,
+  normalizeSubagentMaxSteps,
   resolvePathInsideRoots,
   truncatePreviewCode
 } from '../dist/workspaceHelpers.mjs';
@@ -87,6 +89,22 @@ test('normalizeMaxAgentSteps and normalizeCommandTimeoutSeconds clamp and suppor
   assert.equal(normalizeCommandTimeoutSeconds(Number.POSITIVE_INFINITY), 0);
   assert.equal(normalizeCommandTimeoutSeconds(120.7), 120);
   assert.equal(normalizeCommandTimeoutSeconds(99999), 3600);
+});
+
+test('normalizeMaxParallelSubagents and normalizeSubagentMaxSteps clamp and apply defaults', () => {
+  assert.equal(normalizeMaxParallelSubagents(0), 3);
+  assert.equal(normalizeMaxParallelSubagents(-2), 3);
+  assert.equal(normalizeMaxParallelSubagents(Number.NaN), 3);
+  assert.equal(normalizeMaxParallelSubagents(1.9), 1);
+  assert.equal(normalizeMaxParallelSubagents(4), 4);
+  assert.equal(normalizeMaxParallelSubagents(99), 8);
+
+  assert.equal(normalizeSubagentMaxSteps(0), 12);
+  assert.equal(normalizeSubagentMaxSteps(-3), 12);
+  assert.equal(normalizeSubagentMaxSteps(Number.POSITIVE_INFINITY), 12);
+  assert.equal(normalizeSubagentMaxSteps(1.8), 1);
+  assert.equal(normalizeSubagentMaxSteps(15), 15);
+  assert.equal(normalizeSubagentMaxSteps(999), 100);
 });
 
 test('detectLanguageFromPath and truncatePreviewCode map extensions and truncate on line boundaries', () => {

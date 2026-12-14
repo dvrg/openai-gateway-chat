@@ -114,7 +114,7 @@ export class SessionStore {
     const dir = path.dirname(this.storageFilePath);
     await fs.mkdir(dir, { recursive: true });
     const tmpPath = `${this.storageFilePath}.${crypto.randomUUID()}.tmp`;
-    await fs.writeFile(tmpPath, JSON.stringify(sessions, null, 2), 'utf8');
+    await fs.writeFile(tmpPath, JSON.stringify(sessions), 'utf8');
     await fs.rename(tmpPath, this.storageFilePath);
   }
 }

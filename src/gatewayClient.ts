@@ -201,10 +201,15 @@ function extractModelEntries(payload: unknown): unknown[] {
   return [];
 }
 
+export interface ParsedToolCallDelta extends ToolCallDelta {
+  hasExplicitIndex?: boolean;
+  singleInChunk?: boolean;
+}
+
 export interface ParsedSseResult {
   contentDeltas: string[];
   reasoningDeltas: string[];
-  toolCallDeltas: ToolCallDelta[];
+  toolCallDeltas: ParsedToolCallDelta[];
   remainingBuffer: string;
   done: boolean;
 }
@@ -232,22 +237,22 @@ function extractTextFromChoicePart(part: unknown): string {
   return '';
 }
 
-function extractToolCallDeltas(rawToolCalls: unknown): ToolCallDelta[] {
+function extractToolCallDeltas(rawToolCalls: unknown): ParsedToolCallDelta[] {
   if (!Array.isArray(rawToolCalls)) {
     return [];
   }
 
-  const deltas: ToolCallDelta[] = [];
+  const singleInChunk = rawToolCalls.length === 1;
+  const deltas: ParsedToolCallDelta[] = [];
   for (let fallbackIndex = 0; fallbackIndex < rawToolCalls.length; fallbackIndex += 1) {
     const raw = rawToolCalls[fallbackIndex];
     if (!raw || typeof raw !== 'object') {
       continue;
     }
     const item = raw as Record<string, unknown>;
-    const index =
-      typeof item.index === 'number' && Number.isInteger(item.index) && item.index >= 0
-        ? item.index
-        : fallbackIndex;
+    const hasExplicitIndex =
+      typeof item.index === 'number' && Number.isInteger(item.index) && item.index >= 0;
+    const index = hasExplicitIndex ? (item.index as number) : fallbackIndex;
     const id = typeof item.id === 'string' && item.id ? item.id : undefined;
     const fn =
       item.function && typeof item.function === 'object'
@@ -256,7 +261,7 @@ function extractToolCallDeltas(rawToolCalls: unknown): ToolCallDelta[] {
     const name = fn && typeof fn.name === 'string' ? fn.name : undefined;
     const args = fn && typeof fn.arguments === 'string' ? fn.arguments : undefined;
 
-    deltas.push({ index, id, name, arguments: args });
+    deltas.push({ index, hasExplicitIndex, singleInChunk, id, name, arguments: args });
   }
   return deltas;
 }
@@ -268,7 +273,7 @@ export function parseSseLines(chunkText: string, buffer: string): ParsedSseResul
 
   const contentDeltas: string[] = [];
   const reasoningDeltas: string[] = [];
-  const toolCallDeltas: ToolCallDelta[] = [];
+  const toolCallDeltas: ParsedToolCallDelta[] = [];
   let done = false;
 
   for (const rawLine of lines) {
@@ -356,27 +361,91 @@ export function parseSseLines(chunkText: string, buffer: string): ParsedSseResul
   return { contentDeltas, reasoningDeltas, toolCallDeltas, remainingBuffer, done };
 }
 
+let fallbackToolCallSeq = 0;
+
+function nextFallbackToolCallId(slot: number): string {
+  fallbackToolCallSeq += 1;
+  return `call_${slot}_${Date.now()}_${fallbackToolCallSeq}`;
+}
+
+interface ToolCallAccumulator {
+  slots: Map<number, ToolCall>;
+  idToSlot: Map<string, number>;
+  fallbackIds: Set<string>;
+  lastSlot: number | undefined;
+}
+
+function createToolCallAccumulator(): ToolCallAccumulator {
+  return {
+    slots: new Map<number, ToolCall>(),
+    idToSlot: new Map<string, number>(),
+    fallbackIds: new Set<string>(),
+    lastSlot: undefined
+  };
+}
+
+function allocateNextSlot(slots: Map<number, ToolCall>, preferred = 0): number {
+  let slot = preferred;
+  while (slots.has(slot)) {
+    slot += 1;
+  }
+  return slot;
+}
+
 function mergeToolCallDeltas(
-  accumulator: Map<number, ToolCall>,
-  deltas: ToolCallDelta[]
+  accumulator: ToolCallAccumulator,
+  deltas: ParsedToolCallDelta[]
 ): void {
   for (const delta of deltas) {
-    let existing = accumulator.get(delta.index);
+    let slot: number;
+    if (delta.hasExplicitIndex) {
+      slot = delta.index;
+    } else if (delta.id) {
+      const mapped = accumulator.idToSlot.get(delta.id);
+      slot =
+        mapped !== undefined
+          ? mapped
+          : allocateNextSlot(accumulator.slots, delta.index);
+    } else if (
+      delta.index === 0 &&
+      delta.singleInChunk &&
+      accumulator.lastSlot !== undefined
+    ) {
+      slot = accumulator.lastSlot;
+    } else {
+      slot = delta.index;
+    }
+
+    let existing = accumulator.slots.get(slot);
     if (!existing) {
+      const fallbackId = delta.id ? undefined : nextFallbackToolCallId(slot);
       existing = {
-        id: delta.id || `call_${delta.index}_${Date.now()}`,
+        id: delta.id || fallbackId!,
         type: 'function',
         function: {
           name: '',
           arguments: ''
         }
       };
-      accumulator.set(delta.index, existing);
-    } else if (delta.id && !existing.id.startsWith('call_')) {
-      existing.id = delta.id;
-    } else if (delta.id && existing.id.startsWith(`call_${delta.index}_`)) {
-      existing.id = delta.id;
+      accumulator.slots.set(slot, existing);
+      if (fallbackId) {
+        accumulator.fallbackIds.add(fallbackId);
+      }
+    } else if (delta.id) {
+      if (
+        accumulator.fallbackIds.has(existing.id) ||
+        !existing.id.startsWith('call_') ||
+        existing.id.startsWith(`call_${slot}_`)
+      ) {
+        accumulator.fallbackIds.delete(existing.id);
+        existing.id = delta.id;
+      }
     }
+
+    if (delta.id) {
+      accumulator.idToSlot.set(delta.id, slot);
+    }
+    accumulator.lastSlot = slot;
 
     if (delta.name) {
       if (!existing.function.name) {
@@ -392,8 +461,8 @@ function mergeToolCallDeltas(
   }
 }
 
-function finalizeToolCalls(accumulator: Map<number, ToolCall>): ToolCall[] {
-  return [...accumulator.entries()]
+function finalizeToolCalls(accumulator: ToolCallAccumulator): ToolCall[] {
+  return [...accumulator.slots.entries()]
     .sort((a, b) => a[0] - b[0])
     .map(([, call]) => call)
     .filter((call) => call.function.name.trim().length > 0);
@@ -460,7 +529,7 @@ export async function streamChatCompletion(
   );
 
   const contentType = (response.headers.get('content-type') || '').toLowerCase();
-  const toolCallsAcc = new Map<number, ToolCall>();
+  const toolCallsAcc = createToolCallAccumulator();
   let fullContent = '';
   let fullReasoning = '';
 
