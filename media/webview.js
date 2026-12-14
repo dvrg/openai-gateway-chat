@@ -186,6 +186,7 @@
     state.autoApproveEdits = cfg.autoApproveEdits;
     modeTriggerLabel.textContent = cfg.label;
     modeMenuTrigger.title = cfg.title;
+    modeMenuTrigger.setAttribute('aria-label', `Mode: ${cfg.label}`);
     modeMenuTrigger.classList.remove('mode-ask', 'mode-agent', 'mode-agent-auto');
     modeMenuTrigger.classList.add(cfg.className);
     promptInput.placeholder = cfg.placeholder;
@@ -856,54 +857,250 @@
     }
   }
 
-  function appendInlineNodes(parent, text) {
-    const pattern =
-      /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\((https?:\/\/[^\s)]+)\))/g;
-    let lastIndex = 0;
-    let match;
-
-    while ((match = pattern.exec(text)) !== null) {
-      if (match.index > lastIndex) {
-        parent.appendChild(
-          document.createTextNode(text.slice(lastIndex, match.index))
-        );
-      }
-
-      const token = match[0];
-      if (token.startsWith('`') && token.endsWith('`')) {
-        const code = document.createElement('code');
-        code.textContent = token.slice(1, -1);
-        parent.appendChild(code);
-      } else if (token.startsWith('**') && token.endsWith('**')) {
-        const strong = document.createElement('strong');
-        strong.textContent = token.slice(2, -2);
-        parent.appendChild(strong);
-      } else if (token.startsWith('*') && token.endsWith('*')) {
-        const em = document.createElement('em');
-        em.textContent = token.slice(1, -1);
-        parent.appendChild(em);
-      } else if (token.startsWith('[') && match[2]) {
-        const labelEnd = token.indexOf('](');
-        const label = token.slice(1, labelEnd);
-        const url = match[2];
-        const link = document.createElement('a');
-        link.href = url;
-        link.textContent = label;
-        link.addEventListener('click', (event) => {
-          event.preventDefault();
-          vscode.postMessage({ type: 'openExternal', url });
-        });
-        parent.appendChild(link);
+  function findClosingBackticks(text, startIndex, tickCount) {
+    let i = startIndex;
+    while (i < text.length && text[i] !== '\n') {
+      if (text[i] === '`') {
+        let run = 0;
+        while (text[i + run] === '`') {
+          run += 1;
+        }
+        if (run === tickCount) {
+          return i;
+        }
+        i += run;
       } else {
-        parent.appendChild(document.createTextNode(token));
+        i += 1;
+      }
+    }
+    return -1;
+  }
+
+  function parseMarkdownLink(text, startIndex) {
+    if (text[startIndex] !== '[') {
+      return null;
+    }
+    let bracketDepth = 0;
+    let closeBracket = -1;
+    let i = startIndex + 1;
+    while (i < text.length && text[i] !== '\n') {
+      const ch = text[i];
+      if (ch === '\\' && i + 1 < text.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === '`') {
+        let tickCount = 0;
+        while (text[i + tickCount] === '`') {
+          tickCount += 1;
+        }
+        const closeTicks = findClosingBackticks(text, i + tickCount, tickCount);
+        if (closeTicks !== -1) {
+          i = closeTicks + tickCount;
+          continue;
+        }
+      }
+      if (ch === '[') {
+        bracketDepth += 1;
+      } else if (ch === ']') {
+        if (bracketDepth === 0) {
+          closeBracket = i;
+          break;
+        }
+        bracketDepth -= 1;
+      }
+      i += 1;
+    }
+
+    if (closeBracket <= startIndex + 1 || text[closeBracket + 1] !== '(') {
+      return null;
+    }
+
+    const urlStart = closeBracket + 2;
+    const remainder = text.slice(urlStart);
+    if (!/^https?:\/\//.test(remainder)) {
+      return null;
+    }
+
+    let parenDepth = 0;
+    for (let j = urlStart; j < text.length; j += 1) {
+      const ch = text[j];
+      if (ch === '\n' || ch === '\r' || ch === ' ' || ch === '\t') {
+        return null;
+      }
+      if (ch === '(') {
+        parenDepth += 1;
+      } else if (ch === ')') {
+        if (parenDepth === 0) {
+          const url = text.slice(urlStart, j);
+          if (!/^https?:\/\/\S+$/.test(url)) {
+            return null;
+          }
+          return {
+            label: text.slice(startIndex + 1, closeBracket),
+            url,
+            endIndex: j + 1
+          };
+        }
+        parenDepth -= 1;
+      }
+    }
+    return null;
+  }
+
+  function findClosingAsteriskDelim(text, startIndex, delimLen) {
+    let j = startIndex;
+    while (j < text.length && text[j] !== '\n') {
+      const ch = text[j];
+      if (ch === '\\' && j + 1 < text.length) {
+        j += 2;
+        continue;
+      }
+      if (ch === '`') {
+        let tickCount = 0;
+        while (text[j + tickCount] === '`') {
+          tickCount += 1;
+        }
+        const closeTicks = findClosingBackticks(text, j + tickCount, tickCount);
+        if (closeTicks !== -1) {
+          j = closeTicks + tickCount;
+          continue;
+        }
+      }
+      if (ch === '[') {
+        const link = parseMarkdownLink(text, j);
+        if (link) {
+          j = link.endIndex;
+          continue;
+        }
+      }
+      if (ch === '*') {
+        let run = 0;
+        while (text[j + run] === '*') {
+          run += 1;
+        }
+        const prevCh = text[j - 1];
+        const canClose = prevCh && !/\s/.test(prevCh);
+        if (delimLen === 2) {
+          if (run >= 2 && canClose) {
+            return j + run - 2;
+          }
+          j += run;
+          continue;
+        }
+        if (delimLen === 1) {
+          if (run === 2) {
+            const nestedEnd = findClosingAsteriskDelim(text, j + 2, 2);
+            if (nestedEnd !== -1) {
+              j = nestedEnd + 2;
+              continue;
+            }
+          }
+          if (run === 1 && canClose) {
+            return j;
+          }
+          if (run >= 3 && canClose) {
+            return j;
+          }
+          j += run;
+          continue;
+        }
+      }
+      j += 1;
+    }
+    return -1;
+  }
+
+  function appendInlineNodes(parent, text) {
+    let buffer = '';
+    const flushBuffer = () => {
+      if (buffer) {
+        parent.appendChild(document.createTextNode(buffer));
+        buffer = '';
+      }
+    };
+
+    let i = 0;
+    while (i < text.length) {
+      const ch = text[i];
+
+      if (ch === '`') {
+        let tickCount = 0;
+        while (text[i + tickCount] === '`') {
+          tickCount += 1;
+        }
+        const closeTicks = findClosingBackticks(text, i + tickCount, tickCount);
+        if (closeTicks !== -1 && closeTicks > i + tickCount) {
+          flushBuffer();
+          const code = document.createElement('code');
+          code.textContent = text.slice(i + tickCount, closeTicks);
+          parent.appendChild(code);
+          i = closeTicks + tickCount;
+          continue;
+        }
+        buffer += text.slice(i, i + tickCount);
+        i += tickCount;
+        continue;
       }
 
-      lastIndex = pattern.lastIndex;
+      if (ch === '[') {
+        const linkMatch = parseMarkdownLink(text, i);
+        if (linkMatch) {
+          flushBuffer();
+          const link = document.createElement('a');
+          link.href = linkMatch.url;
+          link.addEventListener('click', (event) => {
+            event.preventDefault();
+            vscode.postMessage({ type: 'openExternal', url: linkMatch.url });
+          });
+          appendInlineNodes(link, linkMatch.label);
+          parent.appendChild(link);
+          i = linkMatch.endIndex;
+          continue;
+        }
+      }
+
+      if (ch === '*') {
+        let run = 0;
+        while (text[i + run] === '*') {
+          run += 1;
+        }
+        const prevCh = i > 0 ? text[i - 1] : '';
+        const nextCh = text[i + (run >= 2 ? 2 : 1)];
+        const canOpen = Boolean(nextCh && !/\s/.test(nextCh));
+
+        if (run >= 2 && canOpen) {
+          const closePos = findClosingAsteriskDelim(text, i + 2, 2);
+          if (closePos !== -1 && closePos > i + 2) {
+            flushBuffer();
+            const strong = document.createElement('strong');
+            appendInlineNodes(strong, text.slice(i + 2, closePos));
+            parent.appendChild(strong);
+            i = closePos + 2;
+            continue;
+          }
+        } else if (run === 1 && canOpen && (!prevCh || !/[A-Za-z0-9]/.test(prevCh))) {
+          const closePos = findClosingAsteriskDelim(text, i + 1, 1);
+          if (closePos !== -1 && closePos > i + 1) {
+            flushBuffer();
+            const em = document.createElement('em');
+            appendInlineNodes(em, text.slice(i + 1, closePos));
+            parent.appendChild(em);
+            i = closePos + 1;
+            continue;
+          }
+        }
+
+        buffer += text.slice(i, i + run);
+        i += run;
+        continue;
+      }
+
+      buffer += ch;
+      i += 1;
     }
 
-    if (lastIndex < text.length) {
-      parent.appendChild(document.createTextNode(text.slice(lastIndex)));
-    }
+    flushBuffer();
   }
 
   function appendToken(parent, cls, text) {
@@ -972,7 +1169,7 @@
         if (m[6]) return [['tok-keyword', m[6]]];
         return [['', m[0]]];
       };
-    } else if (lang === 'yaml' || lang === 'yml' || lang === 'md' || lang === 'markdown') {
+    } else if (lang === 'yaml' || lang === 'yml') {
       regex = /(#[^\n]*)|("(?:\\.|[^"\\])*"|'[^']*')|(^|\n)([ \t]*[\w.-]+)(\s*:)|\b(true|false|null|yes|no)\b|\b(-?\d+(?:\.\d+)?)\b/g;
       classify = (m) => {
         if (m[1]) return [['tok-comment', m[1]]];
@@ -980,6 +1177,17 @@
         if (m[4]) return [['', m[3]], ['tok-key', m[4]], ['', m[5]]];
         if (m[6]) return [['tok-keyword', m[6]]];
         if (m[7]) return [['tok-number', m[7]]];
+        return [['', m[0]]];
+      };
+    } else if (lang === 'md' || lang === 'markdown') {
+      regex = /(^|\n)(#{1,6}(?:[ \t]+[^\n]*)?)|(^|\n)(```[^\n]*|~~~[^\n]*)|(^|\n)(>[ \t]?[^\n]*)|(`[^`\n]+`)|(\*\*[^*\n]+\*\*|\*[^*\n]+\*)|(\[[^\]\n]+\]\([^\s)]+\))/g;
+      classify = (m) => {
+        if (m[2]) return [['', m[1]], ['tok-keyword', m[2]]];
+        if (m[4]) return [['', m[3]], ['tok-attr', m[4]]];
+        if (m[6]) return [['', m[5]], ['tok-string', m[6]]];
+        if (m[7]) return [['tok-string', m[7]]];
+        if (m[8]) return [['tok-type', m[8]]];
+        if (m[9]) return [['tok-fn', m[9]]];
         return [['', m[0]]];
       };
     } else if (lang === 'py' || lang === 'python') {
@@ -993,8 +1201,8 @@
         if (m[6]) return [['tok-fn', m[6]], ['', m[7]]];
         return [['', m[0]]];
       };
-    } else {
-      regex = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(`(?:\\.|[^`\\])*`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(<\/?)([A-Za-z][\w.]*)|\b(import|from|export|default|type|interface|class|extends|implements|function|const|let|var|return|if|else|switch|case|break|continue|for|of|in|while|do|try|catch|finally|throw|new|async|await|yield|typeof|keyof|as|true|false|null|undefined|void|pub|fn|struct|enum|impl|match|use|mod|package|func|defer|SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|JOIN|ON|AND|OR|AS|ORDER|BY|LIMIT)\b|\b(0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b|\b([A-Z][A-Za-z0-9_]*)\b|\b([a-zA-Z_$][\w$]*)(\s*\()/g;
+    } else if (lang === 'jsx' || lang === 'tsx') {
+      regex = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(`(?:\\.|[^`\\])*`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(<\/?)([A-Za-z][\w.]*)|\b(import|from|export|default|type|interface|class|extends|implements|function|const|let|var|return|if|else|switch|case|break|continue|for|of|in|while|do|try|catch|finally|throw|new|async|await|yield|typeof|keyof|as|true|false|null|undefined|void)\b|\b(0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b|\b([A-Z][A-Za-z0-9_]*)\b|\b([a-zA-Z_$][\w$]*)(\s*\()/g;
       classify = (m) => {
         if (m[1]) return [['tok-comment', m[1]]];
         if (m[2]) return [['tok-string', m[2]]];
@@ -1006,6 +1214,17 @@
         if (m[6]) return [['tok-number', m[6]]];
         if (m[7]) return [['tok-type', m[7]]];
         if (m[8]) return [['tok-fn', m[8]], ['', m[9]]];
+        return [['', m[0]]];
+      };
+    } else {
+      regex = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(`(?:\\.|[^`\\])*`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|\b(import|from|export|default|type|interface|class|extends|implements|function|const|let|var|return|if|else|switch|case|break|continue|for|of|in|while|do|try|catch|finally|throw|new|async|await|yield|typeof|keyof|as|true|false|null|undefined|void|pub|fn|struct|enum|impl|match|use|mod|package|func|defer|SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|JOIN|ON|AND|OR|AS|ORDER|BY|LIMIT)\b|\b(0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b|\b([A-Z][A-Za-z0-9_]*)\b|\b([a-zA-Z_$][\w$]*)(\s*\()/g;
+      classify = (m) => {
+        if (m[1]) return [['tok-comment', m[1]]];
+        if (m[2]) return [['tok-string', m[2]]];
+        if (m[3]) return [['tok-keyword', m[3]]];
+        if (m[4]) return [['tok-number', m[4]]];
+        if (m[5]) return [['tok-type', m[5]]];
+        if (m[6]) return [['tok-fn', m[6]], ['', m[7]]];
         return [['', m[0]]];
       };
     }
@@ -1029,6 +1248,37 @@
     }
   }
 
+  function legacyCopyText(text) {
+    if (typeof document.execCommand !== 'function' || !document.body) {
+      return false;
+    }
+    const previousFocus = document.activeElement;
+    const field = document.createElement('textarea');
+    field.value = text;
+    field.setAttribute('readonly', '');
+    field.setAttribute('aria-hidden', 'true');
+    field.style.position = 'fixed';
+    field.style.insetBlockStart = '0';
+    field.style.left = '-9999px';
+    field.style.opacity = '0';
+    document.body.appendChild(field);
+    if (typeof field.select === 'function') {
+      field.select();
+    }
+    try {
+      return Boolean(document.execCommand('copy'));
+    } catch {
+      return false;
+    } finally {
+      if (field.parentNode) {
+        field.parentNode.removeChild(field);
+      }
+      if (previousFocus && typeof previousFocus.focus === 'function') {
+        previousFocus.focus({ preventScroll: true });
+      }
+    }
+  }
+
   function createCodeBlockElement(language, codeText) {
     const wrapper = document.createElement('div');
     wrapper.className = 'code-block';
@@ -1047,15 +1297,39 @@
     copyBtn.type = 'button';
     copyBtn.className = 'code-action-btn';
     copyBtn.textContent = 'Copy';
+    let copyResetTimer = null;
+    const scheduleCopyLabelReset = (delayMs) => {
+      if (copyResetTimer !== null) {
+        clearTimeout(copyResetTimer);
+      }
+      copyResetTimer = setTimeout(() => {
+        copyResetTimer = null;
+        copyBtn.textContent = 'Copy';
+      }, delayMs);
+    };
     copyBtn.addEventListener('click', async () => {
+      let copied = false;
       try {
-        await navigator.clipboard.writeText(codeText);
-        copyBtn.textContent = 'Copied';
-        setTimeout(() => {
-          copyBtn.textContent = 'Copy';
-        }, 1200);
+        if (
+          typeof navigator !== 'undefined' &&
+          navigator.clipboard &&
+          typeof navigator.clipboard.writeText === 'function'
+        ) {
+          await navigator.clipboard.writeText(codeText);
+          copied = true;
+        }
       } catch {
+        copied = false;
+      }
+      if (!copied) {
+        copied = legacyCopyText(codeText);
+      }
+      if (copied) {
+        copyBtn.textContent = 'Copied';
+        scheduleCopyLabelReset(1200);
+      } else {
         copyBtn.textContent = 'Copy failed';
+        scheduleCopyLabelReset(1500);
       }
     });
     actions.appendChild(copyBtn);
@@ -1094,10 +1368,118 @@
     return wrapper;
   }
 
-  function renderTextBlocksToFragment(container, text) {
-    const lines = text.split(/\r?\n/);
+  function parseFenceOpen(line, minIndent = 0, maxIndent = 3) {
+    const match = /^(\s*)(`{3,}|~{3,})([^\r\n]*)$/.exec(line);
+    if (!match) {
+      return null;
+    }
+    const indent = match[1].replace(/\t/g, '  ').length;
+    if (indent < minIndent || indent > maxIndent) {
+      return null;
+    }
+    const fenceToken = match[2];
+    const fenceChar = fenceToken[0];
+    const info = match[3];
+    if (fenceChar === '`' && info.includes('`')) {
+      return null;
+    }
+    return {
+      indent,
+      char: fenceChar,
+      length: fenceToken.length,
+      language: info.trim().split(/\s+/)[0] || ''
+    };
+  }
+
+  function isFenceClose(line, openFence, maxStripIndent = 3) {
+    const match = /^(\s*)(?:(`+)|(~+))\s*$/.exec(line);
+    if (!match) {
+      return false;
+    }
+    const indent = match[1].replace(/\t/g, '  ').length;
+    if (indent > maxStripIndent) {
+      return false;
+    }
+    const closeToken = match[2] || match[3] || '';
+    return (
+      closeToken &&
+      closeToken[0] === openFence.char &&
+      closeToken.length >= openFence.length
+    );
+  }
+
+  function stripIndentSpaces(line, maxSpaces) {
+    let expanded = line.replace(/^\t+/, (tabs) => '  '.repeat(tabs.length));
+    let removed = 0;
+    while (removed < maxSpaces && expanded[removed] === ' ') {
+      removed += 1;
+    }
+    return expanded.slice(removed);
+  }
+
+  function splitTableRow(line) {
+    const cells = [];
+    let current = '';
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i];
+      if (ch === '\\' && line[i + 1] === '|') {
+        current += '|';
+        i += 1;
+        continue;
+      }
+      if (ch === '|') {
+        cells.push(current);
+        current = '';
+        continue;
+      }
+      current += ch;
+    }
+    cells.push(current);
+
+    if (cells.length > 0 && /^\s*$/.test(cells[0])) {
+      cells.shift();
+    }
+    if (cells.length > 0 && /^\s*$/.test(cells[cells.length - 1])) {
+      cells.pop();
+    }
+    return cells.map((cell) => cell.trim());
+  }
+
+  function parseTableAlignments(line) {
+    if (!line || !line.includes('|')) {
+      return null;
+    }
+    const cells = splitTableRow(line);
+    if (!cells.length) {
+      return null;
+    }
+    const alignments = [];
+    for (const cell of cells) {
+      if (!/^:?-{1,}:?$/.test(cell)) {
+        return null;
+      }
+      const left = cell.startsWith(':');
+      const right = cell.endsWith(':');
+      if (left && right) {
+        alignments.push('center');
+      } else if (right) {
+        alignments.push('right');
+      } else if (left) {
+        alignments.push('left');
+      } else {
+        alignments.push('');
+      }
+    }
+    return alignments;
+  }
+
+  function isHorizontalRuleLine(line) {
+    return /^ {0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$/.test(line);
+  }
+
+  function renderBlocksToContainer(container, lines) {
     let paragraphLines = [];
-    let listStack = []; // Array<{ el, type: 'ul' | 'ol', indent: number, lastLi: HTMLLIElement | null }>
+    let listStack = []; // Array<{ el, type: 'ul' | 'ol', indent: number, lastLi: HTMLLIElement | null, activeP: HTMLParagraphElement | null, sawBlankInItem: boolean }>
 
     const flushParagraph = () => {
       if (!paragraphLines.length) {
@@ -1143,7 +1525,9 @@
           el: createListElement(type, orderedNumber),
           type,
           indent,
-          lastLi: null
+          lastLi: null,
+          activeP: null,
+          sawBlankInItem: false
         });
       } else if (indent > top.indent && top.lastLi) {
         const nestedEl = createListElement(type, orderedNumber);
@@ -1152,7 +1536,9 @@
           el: nestedEl,
           type,
           indent,
-          lastLi: null
+          lastLi: null,
+          activeP: null,
+          sawBlankInItem: false
         });
       } else if (top.type !== type) {
         if (listStack.length === 1) {
@@ -1161,7 +1547,9 @@
             el: createListElement(type, orderedNumber),
             type,
             indent,
-            lastLi: null
+            lastLi: null,
+            activeP: null,
+            sawBlankInItem: false
           });
         } else {
           listStack.pop();
@@ -1172,7 +1560,9 @@
             el: siblingEl,
             type,
             indent,
-            lastLi: null
+            lastLi: null,
+            activeP: null,
+            sawBlankInItem: false
           });
         }
       }
@@ -1185,20 +1575,159 @@
       appendInlineNodes(li, itemText);
       currentList.el.appendChild(li);
       currentList.lastLi = li;
+      currentList.activeP = null;
+      currentList.sawBlankInItem = false;
     };
 
-    for (const line of lines) {
-      const headingMatch = /^(#{1,4})\s+(.+)$/.exec(line);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+
+      // Indented fenced code block inside an active list item (e.g. 4-space indented ```js)
+      if (listStack.length > 0) {
+        const indentedFence = parseFenceOpen(line, 2, 64);
+        if (indentedFence) {
+          const codeLines = [];
+          let j = i + 1;
+          for (; j < lines.length; j += 1) {
+            if (isFenceClose(lines[j], indentedFence, 64)) {
+              break;
+            }
+            codeLines.push(stripIndentSpaces(lines[j], indentedFence.indent));
+          }
+          const currentList = listStack[listStack.length - 1];
+          if (currentList.lastLi) {
+            currentList.lastLi.appendChild(
+              createCodeBlockElement(indentedFence.language, codeLines.join('\n'))
+            );
+            currentList.activeP = null;
+            currentList.sawBlankInItem = true;
+          }
+          i = j < lines.length ? j : lines.length - 1;
+          continue;
+        }
+      }
+
+      // Top-level fenced code block (0-3 leading spaces)
+      const topFence = parseFenceOpen(line, 0, 3);
+      if (topFence) {
+        flushParagraph();
+        flushList();
+        const codeLines = [];
+        let j = i + 1;
+        for (; j < lines.length; j += 1) {
+          if (isFenceClose(lines[j], topFence, 3)) {
+            break;
+          }
+          codeLines.push(lines[j]);
+        }
+        container.appendChild(
+          createCodeBlockElement(topFence.language, codeLines.join('\n'))
+        );
+        i = j < lines.length ? j : lines.length - 1;
+        continue;
+      }
+
+      // Horizontal rule
+      if (isHorizontalRuleLine(line)) {
+        flushParagraph();
+        flushList();
+        container.appendChild(document.createElement('hr'));
+        continue;
+      }
+
+      // Heading
+      const headingMatch = /^ {0,3}(#{1,6})\s+(.+)$/.exec(line);
       if (headingMatch) {
         flushParagraph();
         flushList();
-        const level = Math.min(4, headingMatch[1].length);
+        const level = Math.min(6, headingMatch[1].length);
         const heading = document.createElement(`h${level}`);
         appendInlineNodes(heading, headingMatch[2]);
         container.appendChild(heading);
         continue;
       }
 
+      // Blockquote
+      if (/^ {0,3}>\s?/.test(line)) {
+        flushParagraph();
+        flushList();
+        const quoteLines = [];
+        let j = i;
+        while (j < lines.length && /^ {0,3}>\s?/.test(lines[j])) {
+          quoteLines.push(lines[j].replace(/^ {0,3}>\s?/, ''));
+          j += 1;
+        }
+        const blockquote = document.createElement('blockquote');
+        renderBlocksToContainer(blockquote, quoteLines);
+        container.appendChild(blockquote);
+        i = j - 1;
+        continue;
+      }
+
+      // GFM Pipe Table
+      if (i + 1 < lines.length && line.includes('|')) {
+        const alignments = parseTableAlignments(lines[i + 1]);
+        const headers = alignments ? splitTableRow(line) : null;
+        if (alignments && headers && headers.length === alignments.length) {
+          flushParagraph();
+          flushList();
+
+          const wrap = document.createElement('div');
+          wrap.className = 'table-wrap scroller';
+          wrap.setAttribute('tabindex', '0');
+          wrap.setAttribute('role', 'region');
+          wrap.setAttribute('aria-label', 'Table');
+
+          const table = document.createElement('table');
+          const thead = document.createElement('thead');
+          const headerRow = document.createElement('tr');
+          headers.forEach((cellText, colIdx) => {
+            const th = document.createElement('th');
+            th.setAttribute('scope', 'col');
+            if (alignments[colIdx]) {
+              th.style.textAlign = alignments[colIdx];
+            }
+            appendInlineNodes(th, cellText);
+            headerRow.appendChild(th);
+          });
+          thead.appendChild(headerRow);
+          table.appendChild(thead);
+
+          const tbody = document.createElement('tbody');
+          let j = i + 2;
+          while (j < lines.length) {
+            const rowLine = lines[j];
+            if (
+              !rowLine.trim() ||
+              !rowLine.includes('|') ||
+              parseFenceOpen(rowLine, 0, 3) ||
+              isHorizontalRuleLine(rowLine) ||
+              /^ {0,3}(?:#{1,6}\s|>\s?)/.test(rowLine)
+            ) {
+              break;
+            }
+            const cells = splitTableRow(rowLine);
+            const tr = document.createElement('tr');
+            for (let colIdx = 0; colIdx < headers.length; colIdx += 1) {
+              const td = document.createElement('td');
+              if (alignments[colIdx]) {
+                td.style.textAlign = alignments[colIdx];
+              }
+              appendInlineNodes(td, cells[colIdx] ?? '');
+              tr.appendChild(td);
+            }
+            tbody.appendChild(tr);
+            j += 1;
+          }
+          table.appendChild(tbody);
+          wrap.appendChild(table);
+          container.appendChild(wrap);
+          i = j - 1;
+          continue;
+        }
+      }
+
+      // Unordered list item
       const ulMatch = /^(\s*)[-*]\s+(.+)$/.exec(line);
       if (ulMatch) {
         flushParagraph();
@@ -1211,6 +1740,7 @@
         continue;
       }
 
+      // Ordered list item
       const olMatch = /^(\s*)(\d+)\.\s+(.+)$/.exec(line);
       if (olMatch) {
         flushParagraph();
@@ -1223,13 +1753,58 @@
         continue;
       }
 
+      // Blank line
       if (!line.trim()) {
         flushParagraph();
-        flushList();
+        if (listStack.length > 0) {
+          let nextNonBlank = '';
+          for (let k = i + 1; k < lines.length; k += 1) {
+            if (lines[k].trim()) {
+              nextNonBlank = lines[k];
+              break;
+            }
+          }
+          const continuesList =
+            Boolean(nextNonBlank) &&
+            !isHorizontalRuleLine(nextNonBlank) &&
+            (/^\s*[-*]\s+/.test(nextNonBlank) ||
+              /^\s*\d+\.\s+/.test(nextNonBlank) ||
+              Boolean(parseFenceOpen(nextNonBlank, 2, 64)) ||
+              /^\s{2,}\S/.test(nextNonBlank));
+          if (continuesList) {
+            listStack[listStack.length - 1].sawBlankInItem = true;
+            listStack[listStack.length - 1].activeP = null;
+          } else {
+            flushList();
+          }
+        }
         continue;
       }
 
-      flushList();
+      // Continuation line inside an active list item
+      if (listStack.length > 0) {
+        const currentList = listStack[listStack.length - 1];
+        const isIndentedContinuation = /^\s{2,}\S/.test(line);
+        if (currentList.lastLi && (isIndentedContinuation || !currentList.sawBlankInItem)) {
+          const trimmedLine = line.trim();
+          if (currentList.sawBlankInItem) {
+            const p = document.createElement('p');
+            appendInlineNodes(p, trimmedLine);
+            currentList.lastLi.appendChild(p);
+            currentList.activeP = p;
+            currentList.sawBlankInItem = false;
+          } else if (currentList.activeP) {
+            currentList.activeP.appendChild(document.createTextNode(' '));
+            appendInlineNodes(currentList.activeP, trimmedLine);
+          } else {
+            currentList.lastLi.appendChild(document.createTextNode(' '));
+            appendInlineNodes(currentList.lastLi, trimmedLine);
+          }
+          continue;
+        }
+        flushList();
+      }
+
       paragraphLines.push(line);
     }
 
@@ -1240,61 +1815,7 @@
   function renderMarkdownToFragment(markdownText) {
     const fragment = document.createDocumentFragment();
     const lines = String(markdownText || '').split(/\r?\n/);
-    let textLines = [];
-    let openFence = null; // { char: '`' | '~', length: number, language: string, lines: string[] }
-
-    const flushText = () => {
-      if (textLines.length > 0) {
-        renderTextBlocksToFragment(fragment, textLines.join('\n'));
-        textLines = [];
-      }
-    };
-
-    for (const line of lines) {
-      if (!openFence) {
-        const openMatch = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/.exec(line);
-        if (openMatch) {
-          const fenceToken = openMatch[1];
-          const fenceChar = fenceToken[0];
-          const info = openMatch[2];
-          if (!(fenceChar === '`' && info.includes('`'))) {
-            flushText();
-            openFence = {
-              char: fenceChar,
-              length: fenceToken.length,
-              language: info.trim().split(/\s+/)[0] || '',
-              lines: []
-            };
-            continue;
-          }
-        }
-        textLines.push(line);
-      } else {
-        const trimmedStart = line.replace(/^ {0,3}/, '');
-        const closeMatch = /^(?:(`+)|(~+))\s*$/.exec(trimmedStart);
-        const closeToken = closeMatch ? closeMatch[1] || closeMatch[2] : '';
-        if (
-          closeToken &&
-          closeToken[0] === openFence.char &&
-          closeToken.length >= openFence.length
-        ) {
-          fragment.appendChild(
-            createCodeBlockElement(openFence.language, openFence.lines.join('\n'))
-          );
-          openFence = null;
-        } else {
-          openFence.lines.push(line);
-        }
-      }
-    }
-
-    flushText();
-    if (openFence) {
-      fragment.appendChild(
-        createCodeBlockElement(openFence.language, openFence.lines.join('\n'))
-      );
-    }
-
+    renderBlocksToContainer(fragment, lines);
     return fragment;
   }
 
@@ -2442,6 +2963,7 @@
       const attText = msg.attachments.map((a) => a.label).join(', ');
       if (!refs.attInfo) {
         refs.attInfo = document.createElement('span');
+        refs.attInfo.className = 'message-attachments';
       }
       if (refs.attSig !== attText) {
         refs.attSig = attText;
@@ -2553,6 +3075,10 @@
       const nextText = String(msg.displayText || '');
       if (nextText !== refs.lastDisplayText) {
         refs.lastDisplayText = nextText;
+        const prevScrolls =
+          msg.role === 'assistant'
+            ? Array.from(refs.body.querySelectorAll('pre'), (pre) => pre.scrollLeft)
+            : [];
         refs.body.textContent = '';
         if (msg.role === 'user') {
           const p = document.createElement('p');
@@ -2561,6 +3087,15 @@
           refs.body.appendChild(p);
         } else if (nextText) {
           refs.body.appendChild(renderMarkdownToFragment(nextText));
+          if (prevScrolls.length > 0) {
+            const newPres = refs.body.querySelectorAll('pre');
+            const count = Math.min(prevScrolls.length, newPres.length);
+            for (let i = 0; i < count; i += 1) {
+              if (prevScrolls[i]) {
+                newPres[i].scrollLeft = prevScrolls[i];
+              }
+            }
+          }
         }
       }
       if (refs.body.childNodes.length > 0) {
@@ -2663,7 +3198,7 @@
           const requestId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
           state.activeRequestId = requestId;
           setStreaming(true);
-          renderMessages();
+          updateActiveAssistantMessage();
           scrollToBottom(true);
           vscode.postMessage({
             type: 'continueAgent',
@@ -2691,6 +3226,7 @@
   }
 
   function renderMessages({ reset = false } = {}) {
+    state.renderScheduled = false;
     const stickToBottom = isNearBottom(messagesList);
 
     if (reset) {
@@ -2761,14 +3297,46 @@
     }
   }
 
+  function appendMessagesFrom() {
+    renderMessages();
+  }
+
+  function updateActiveAssistantMessage() {
+    state.renderScheduled = false;
+    if (!state.messages.length) {
+      renderMessages();
+      return;
+    }
+    const idx = state.messages.length - 1;
+    const active = state.messages[idx];
+    const lastArticle =
+      messagesList.children && messagesList.children.length > 0
+        ? messagesList.children[messagesList.children.length - 1]
+        : null;
+    const refs = lastArticle ? articleRefs.get(lastArticle) : null;
+    if (!lastArticle || !refs || refs.msg !== active) {
+      renderMessages();
+      return;
+    }
+    const stickToBottom = isNearBottom(messagesList);
+    const isActiveAssistant = state.streaming && active.role === 'assistant';
+    patchMessageArticleElement(lastArticle, active, idx, isActiveAssistant);
+    if (stickToBottom) {
+      messagesList.scrollTop = messagesList.scrollHeight;
+    }
+  }
+
   function scheduleRender() {
     if (state.renderScheduled) {
       return;
     }
     state.renderScheduled = true;
     requestAnimationFrame(() => {
+      if (!state.renderScheduled) {
+        return;
+      }
       state.renderScheduled = false;
-      renderMessages();
+      updateActiveAssistantMessage();
     });
   }
 
@@ -2793,13 +3361,13 @@
   function sendPrompt(promptText, extraAttachments = []) {
     const trimmed = promptText.trim();
     if (!trimmed || state.streaming) {
-      return;
+      return false;
     }
 
     const model = currentModelId();
     if (!model) {
       showBanner('Select a model from the bottom bar or enter a custom model ID.', true);
-      return;
+      return false;
     }
 
     closeSkillMenu();
@@ -2818,6 +3386,7 @@
       lineRange: att.lineRange
     }));
 
+    const startIndex = state.messages.length;
     state.messages.push({
       role: 'user',
       displayText: trimmed,
@@ -2838,7 +3407,7 @@
     });
 
     setStreaming(true);
-    renderMessages();
+    appendMessagesFrom(startIndex);
     scrollToBottom(true);
 
     vscode.postMessage({
@@ -2852,16 +3421,15 @@
       agentMode: state.agentMode,
       autoApproveEdits: state.autoApproveEdits
     });
+    return true;
   }
 
   chatForm.addEventListener('submit', (event) => {
     event.preventDefault();
     const text = promptInput.value;
-    if (!text.trim() || state.streaming) {
-      return;
+    if (sendPrompt(text)) {
+      promptInput.value = '';
     }
-    promptInput.value = '';
-    sendPrompt(text);
   });
 
   promptInput.addEventListener('input', () => {
@@ -3162,10 +3730,6 @@
       closeModelMenu({ restoreFocus: true });
       return;
     }
-    if (event.key === 'Tab') {
-      closeModelMenu();
-      return;
-    }
     const entries = getModelPickerEntries();
     if (event.key === 'ArrowDown') {
       event.preventDefault();
@@ -3186,6 +3750,18 @@
     }
     if (event.key === 'Enter') {
       if (event.isComposing || event.keyCode === 229) {
+        return;
+      }
+      const target = event.target;
+      const isNonOptionButton =
+        target === refreshModelsBtn ||
+        (target &&
+          ((typeof target.closest === 'function' &&
+            (target.closest('#refresh-models-btn') ||
+              (target.closest('button') && !target.closest('.model-option')))) ||
+            (target.tagName === 'BUTTON' &&
+              !(target.classList && target.classList.contains('model-option')))));
+      if (isNonOptionButton) {
         return;
       }
       const chosen = entries[state.modelActiveIndex];
@@ -3612,7 +4188,7 @@
             )
           );
         if (hasPendingApproval) {
-          renderMessages();
+          updateActiveAssistantMessage();
           scrollToBottom(false);
         } else {
           scheduleRender();
@@ -3626,7 +4202,7 @@
         }
         state.activeRequestId = null;
         setStreaming(false);
-        renderMessages();
+        updateActiveAssistantMessage();
         break;
       }
 
@@ -3641,7 +4217,7 @@
         }
         state.activeRequestId = null;
         setStreaming(false);
-        renderMessages();
+        updateActiveAssistantMessage();
         break;
       }
 

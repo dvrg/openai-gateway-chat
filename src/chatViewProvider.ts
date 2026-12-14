@@ -45,6 +45,15 @@ const MAX_SUBAGENT_RESULT_CHARS = 24_000;
 const MAX_SUBAGENT_UI_SUMMARY_CHARS = 12_000;
 const MAX_SUBAGENT_UI_PROMPT_CHARS = 2_000;
 
+function escapeXmlAttribute(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 interface PendingApproval {
   resolve: (approved: boolean) => void;
   previewDiff?: () => Promise<void>;
@@ -57,6 +66,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private isWebviewReady = false;
   private activeAbortController?: AbortController;
   private activeRequestId?: string;
+  private modelsRequestSeq = 0;
+  private modelsAbortController?: AbortController;
+  private sessionEpoch = 0;
+  private hasPersistedCurrentSession = false;
   private queuedPrompt?: QueuedActionPrompt;
   private pendingOpenHistory = false;
 
@@ -67,6 +80,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private currentSessionCreatedAt = 0;
   private uiMessages: UiChatMessage[] = [];
   private conversationHistory: ChatMessage[] = [];
+  private readonly transientFailedMessages = new WeakSet<UiChatMessage>();
+  private readonly allocatedUiToolCallIds = new WeakMap<UiChatMessage, Set<string>>();
   private readonly discoveredSkills = new Map<string, SkillInfo>();
   private readonly skillsByLowerName = new Map<string, SkillInfo>();
   private refreshSkillsPromise?: Promise<void>;
@@ -95,6 +110,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     webviewView.onDidDispose(() => {
       this.abortActiveRequest();
+      this.modelsAbortController?.abort();
       if (this.view === webviewView) {
         this.view = undefined;
         this.isWebviewReady = false;
@@ -352,48 +368,75 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private cloneUiMessages(
     finalize: boolean,
+    includeTransient = true,
     sourceMessages: UiChatMessage[] = this.uiMessages
   ): UiChatMessage[] {
-    return sourceMessages.map((msg) => ({
-      role: msg.role,
-      model: msg.model,
-      displayText: msg.displayText,
-      reasoning: msg.reasoning,
-      error: msg.error,
-      attachments: msg.attachments ? [...msg.attachments] : undefined,
-      skills: msg.skills ? [...msg.skills] : undefined,
-      toolCalls: msg.toolCalls
-        ? msg.toolCalls.map((tc) => ({
-            ...tc,
-            status:
-              finalize &&
-              (tc.status === 'running' || tc.status === 'awaiting_approval')
-                ? 'error'
-                : tc.status,
-            subagent: tc.subagent
-              ? this.cloneSubagentState(tc.subagent, finalize)
-              : undefined
-          }))
-        : undefined
-    }));
+    return sourceMessages
+      .filter((msg) => includeTransient || !this.transientFailedMessages.has(msg))
+      .map((msg) => ({
+        role: msg.role,
+        model: msg.model,
+        displayText: msg.displayText,
+        reasoning: msg.reasoning,
+        error: msg.error,
+        attachments: msg.attachments ? [...msg.attachments] : undefined,
+        skills: msg.skills ? [...msg.skills] : undefined,
+        toolCalls: msg.toolCalls
+          ? msg.toolCalls.map((tc) => ({
+              ...tc,
+              status:
+                finalize &&
+                (tc.status === 'running' || tc.status === 'awaiting_approval')
+                  ? 'error'
+                  : tc.status,
+              subagent: tc.subagent
+                ? this.cloneSubagentState(tc.subagent, finalize)
+                : undefined
+            }))
+          : undefined
+      }));
   }
 
   private async persistCurrentSession(finalize = false): Promise<void> {
-    if (!this.currentSessionId || this.uiMessages.length === 0) {
+    if (!this.currentSessionId) {
+      return;
+    }
+
+    const epoch = this.sessionEpoch;
+    const sessionId = this.currentSessionId;
+    const uiMessages = this.cloneUiMessages(finalize, false);
+
+    if (uiMessages.length === 0) {
+      if (this.hasPersistedCurrentSession) {
+        const sessions = await this.sessionStore.deleteSession(sessionId);
+        if (this.sessionEpoch !== epoch || this.currentSessionId !== sessionId) {
+          return;
+        }
+        this.hasPersistedCurrentSession = false;
+        this.postMessage({
+          type: 'historyUpdated',
+          sessions,
+          activeSessionId: this.currentSessionId
+        });
+      }
       return;
     }
 
     const sessions = await this.sessionStore.upsertSession({
-      id: this.currentSessionId,
+      id: sessionId,
       title: this.currentSessionTitle || 'Untitled chat',
       model: this.currentSessionModel,
       workspaceName: this.currentSessionWorkspace,
       createdAt: this.currentSessionCreatedAt || Date.now(),
       updatedAt: Date.now(),
-      uiMessages: this.cloneUiMessages(finalize),
+      uiMessages,
       apiMessages: [...this.conversationHistory]
     });
 
+    if (this.sessionEpoch !== epoch) {
+      return;
+    }
+    this.hasPersistedCurrentSession = true;
     this.postMessage({
       type: 'historyUpdated',
       sessions,
@@ -402,6 +445,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private resetActiveSession(): void {
+    this.activeAbortController = undefined;
+    this.activeRequestId = undefined;
+    this.hasPersistedCurrentSession = false;
     this.currentSessionId = null;
     this.currentSessionTitle = '';
     this.currentSessionModel = '';
@@ -518,6 +564,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
 
       case 'newChat': {
+        this.sessionEpoch += 1;
         this.abortActiveRequest();
         this.resetActiveSession();
         await this.publishHistorySummaries();
@@ -535,8 +582,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
 
       case 'loadSession': {
+        this.sessionEpoch += 1;
+        const loadEpoch = this.sessionEpoch;
         this.abortActiveRequest();
+        this.activeAbortController = undefined;
+        this.activeRequestId = undefined;
         const loaded = await this.sessionStore.getSession(message.sessionId);
+        if (this.sessionEpoch !== loadEpoch) {
+          return;
+        }
         if (!loaded) {
           this.postMessage({
             type: 'statusNotice',
@@ -551,7 +605,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.currentSessionModel = loaded.model;
         this.currentSessionWorkspace = loaded.workspaceName;
         this.currentSessionCreatedAt = loaded.createdAt;
-        this.uiMessages = this.cloneUiMessages(true, loaded.uiMessages);
+        this.hasPersistedCurrentSession = true;
+        this.uiMessages = this.cloneUiMessages(true, true, loaded.uiMessages);
         this.conversationHistory = [...loaded.apiMessages];
 
         this.postMessage({
@@ -570,6 +625,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       case 'deleteSession': {
         const wasActive = message.sessionId === this.currentSessionId;
         if (wasActive) {
+          this.sessionEpoch += 1;
           this.abortActiveRequest();
           this.resetActiveSession();
           this.postMessage({ type: 'sessionCleared' });
@@ -592,6 +648,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         if (confirm !== 'Clear All') {
           return;
         }
+        this.sessionEpoch += 1;
         this.abortActiveRequest();
         this.resetActiveSession();
         const sessions = await this.sessionStore.clearAll();
@@ -733,33 +790,53 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async refreshModels(overrideBaseUrl?: string): Promise<void> {
-    const settings = this.getSettings();
-    const baseUrl = (overrideBaseUrl ?? settings.baseUrl).trim();
-    const apiKey = await this.getApiKey();
-
-    if (!baseUrl) {
-      this.availableModelIds.clear();
-      this.postMessage({
-        type: 'modelsError',
-        error: 'Set a Gateway Base URL in Settings first.'
-      });
-      return;
-    }
+    const requestSeq = ++this.modelsRequestSeq;
+    this.modelsAbortController?.abort();
+    const controller = new AbortController();
+    this.modelsAbortController = controller;
 
     try {
+      const settings = this.getSettings();
+      const baseUrl = (overrideBaseUrl ?? settings.baseUrl).trim();
+      const apiKey = await this.getApiKey();
+
+      if (requestSeq !== this.modelsRequestSeq || controller.signal.aborted) {
+        return;
+      }
+
+      if (!baseUrl) {
+        this.availableModelIds.clear();
+        this.postMessage({
+          type: 'modelsError',
+          error: 'Set a Gateway Base URL in Settings first.'
+        });
+        return;
+      }
+
       const { models, resolvedUrl } = await fetchModels({
         baseUrl,
         apiKey,
-        extraHeaders: settings.extraHeaders
+        extraHeaders: settings.extraHeaders,
+        signal: controller.signal
       });
+      if (requestSeq !== this.modelsRequestSeq || controller.signal.aborted) {
+        return;
+      }
       this.availableModelIds = new Set(models.map((m) => m.id));
       this.postMessage({ type: 'modelsLoaded', models, resolvedUrl });
     } catch (error) {
+      if (requestSeq !== this.modelsRequestSeq || controller.signal.aborted) {
+        return;
+      }
       this.availableModelIds.clear();
       this.postMessage({
         type: 'modelsError',
         error: error instanceof Error ? error.message : String(error)
       });
+    } finally {
+      if (this.modelsAbortController === controller) {
+        this.modelsAbortController = undefined;
+      }
     }
   }
 
@@ -777,6 +854,49 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.activeRequestId = undefined;
     if (controller) {
       controller.abort();
+    }
+  }
+
+  private isCurrentRun(controller: AbortController, runEpoch: number): boolean {
+    return (
+      this.activeAbortController === controller &&
+      this.sessionEpoch === runEpoch
+    );
+  }
+
+  private reconcileDanglingToolCalls(reason: string): void {
+    let assistantIdx = -1;
+    for (let i = this.conversationHistory.length - 1; i >= 0; i -= 1) {
+      const msg = this.conversationHistory[i];
+      if (msg.role === 'assistant' && msg.tool_calls && msg.tool_calls.length > 0) {
+        assistantIdx = i;
+        break;
+      }
+      if (msg.role !== 'tool') {
+        break;
+      }
+    }
+    if (assistantIdx === -1) {
+      return;
+    }
+
+    const assistantMsg = this.conversationHistory[assistantIdx];
+    const respondedIds = new Set<string>();
+    for (let i = assistantIdx + 1; i < this.conversationHistory.length; i += 1) {
+      const msg = this.conversationHistory[i];
+      if (msg.role === 'tool' && msg.tool_call_id) {
+        respondedIds.add(msg.tool_call_id);
+      }
+    }
+
+    for (const tc of assistantMsg.tool_calls ?? []) {
+      if (!respondedIds.has(tc.id)) {
+        this.conversationHistory.push({
+          role: 'tool',
+          tool_call_id: tc.id,
+          content: JSON.stringify({ ok: false, error: reason })
+        });
+      }
     }
   }
 
@@ -864,6 +984,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     });
   }
 
+  private allocateUiToolCallId(
+    assistantUiMsg: UiChatMessage,
+    preferredId: string
+  ): string {
+    let used = this.allocatedUiToolCallIds.get(assistantUiMsg);
+    if (!used) {
+      used = new Set((assistantUiMsg.toolCalls ?? []).map((item) => item.toolCallId));
+      this.allocatedUiToolCallIds.set(assistantUiMsg, used);
+    }
+    if (preferredId && !used.has(preferredId)) {
+      used.add(preferredId);
+      return preferredId;
+    }
+    const base = preferredId || 'tool';
+    const uniqueId = `${base}::${crypto.randomUUID()}`;
+    used.add(uniqueId);
+    return uniqueId;
+  }
+
   private upsertUiToolCall(
     assistantUiMsg: UiChatMessage,
     update: UiToolCall
@@ -913,9 +1052,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       canPreviewDiff?: boolean;
       resultPreview?: string;
       subagent?: UiSubagentState;
-    }
+    },
+    isActive?: () => boolean
   ): void {
-    if (this.activeRequestId !== requestId) {
+    if (this.activeRequestId !== requestId || (isActive && !isActive())) {
       return;
     }
     this.upsertUiToolCall(assistantUiMsg, {
@@ -942,17 +1082,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     autoApproveEdits: boolean,
     signal: AbortSignal,
     allowedToolNames: ReadonlySet<string> | undefined,
-    onUpdate: (payload: {
-      toolCallId: string;
-      name: string;
-      summary: string;
-      argsPreview: string;
-      preview?: ToolPreviewBlock[];
-      status: ToolExecutionStatus;
-      approvalId?: string;
-      canPreviewDiff?: boolean;
-      resultPreview?: string;
-    }) => void
+    onUpdate: (
+      payload: {
+        toolCallId: string;
+        name: string;
+        summary: string;
+        argsPreview: string;
+        preview?: ToolPreviewBlock[];
+        status: ToolExecutionStatus;
+        approvalId?: string;
+        canPreviewDiff?: boolean;
+        resultPreview?: string;
+      },
+      isActive?: () => boolean
+    ) => void,
+    isActive?: () => boolean
   ): Promise<ChatMessage> {
     const toolName = toolCall.function.name;
     let parsedArgs: Record<string, unknown>;
@@ -974,7 +1118,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         argsPreview: toolCall.function.arguments,
         status: 'error',
         resultPreview: message
-      });
+      }, isActive);
       return {
         role: 'tool',
         tool_call_id: toolCall.id,
@@ -1001,7 +1145,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         argsPreview: JSON.stringify(parsedArgs, null, 2),
         status: 'error',
         resultPreview: message
-      });
+      }, isActive);
       return {
         role: 'tool',
         tool_call_id: toolCall.id,
@@ -1028,7 +1172,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         status: 'awaiting_approval',
         approvalId,
         canPreviewDiff: prepared.canPreviewDiff
-      });
+      }, isActive);
 
       const approved = await this.waitForUserApproval(
         approvalId,
@@ -1045,7 +1189,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           preview: prepared.preview,
           status: 'rejected',
           resultPreview: signal.aborted ? 'Aborted' : 'Rejected by user'
-        });
+        }, isActive);
         if (signal.aborted) {
           throw new Error('Generation stopped.');
         }
@@ -1064,7 +1208,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       argsPreview: prepared.argsPreview,
       preview: prepared.preview,
       status: 'running'
-    });
+    }, isActive);
 
     try {
       const { output, resultPreview } = await prepared.run(signal);
@@ -1077,7 +1221,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         preview: prepared.preview,
         status,
         resultPreview
-      });
+      }, isActive);
       return {
         role: 'tool',
         tool_call_id: toolCall.id,
@@ -1093,7 +1237,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         preview: prepared.preview,
         status: 'error',
         resultPreview: signal.aborted ? 'Aborted' : message
-      });
+      }, isActive);
       if (signal.aborted) {
         throw error;
       }
@@ -1111,9 +1255,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     assistantUiMsg: UiChatMessage,
     settings: GatewaySettings,
     autoApproveEdits: boolean,
-    signal: AbortSignal
+    signal: AbortSignal,
+    isActive?: () => boolean
   ): Promise<ChatMessage> {
-    const uiToolCallId = crypto.randomUUID();
+    const uiToolCallId = this.allocateUiToolCallId(assistantUiMsg, toolCall.id);
     return this.executeWorkspaceToolCall(
       toolCall,
       uiToolCallId,
@@ -1121,7 +1266,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       autoApproveEdits,
       signal,
       undefined,
-      (payload) => this.emitToolUpdate(requestId, assistantUiMsg, payload)
+      (payload, activeCheck) =>
+        this.emitToolUpdate(requestId, assistantUiMsg, payload, activeCheck),
+      isActive
     );
   }
 
@@ -1132,9 +1279,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     assistantUiMsg: UiChatMessage,
     settings: GatewaySettings,
     autoApproveEdits: boolean,
-    signal: AbortSignal
+    signal: AbortSignal,
+    isActive?: () => boolean
   ): Promise<ChatMessage> {
-    const uiToolCallId = crypto.randomUUID();
+    const uiToolCallId = this.allocateUiToolCallId(assistantUiMsg, toolCall.id);
 
     if (!settings.enableSubagents) {
       const message =
@@ -1146,7 +1294,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         argsPreview: toolCall.function.arguments,
         status: 'error',
         resultPreview: message
-      });
+      }, isActive);
       return {
         role: 'tool',
         tool_call_id: toolCall.id,
@@ -1256,7 +1404,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (resolvedSkill) {
         try {
           const instructions = await loadSkillContent(resolvedSkill.filePath);
-          effectivePrompt = `Follow the instructions in the active skill below for this subtask.\n\n<active_skill name="${resolvedSkill.name}" scope="${resolvedSkill.scope}" path="${resolvedSkill.filePath}">\n${instructions}\n</active_skill>\n\n${rawPrompt}`;
+          effectivePrompt = `Follow the instructions in the active skill below for this subtask.\n\n<active_skill name="${escapeXmlAttribute(resolvedSkill.name)}" scope="${escapeXmlAttribute(resolvedSkill.scope)}" path="${escapeXmlAttribute(resolvedSkill.filePath)}">\n${instructions}\n</active_skill>\n\n${rawPrompt}`;
         } catch {
           skillWarning = `Skill "${resolvedSkill.name}" could not be read.`;
           resolvedSkill = undefined;
@@ -1266,7 +1414,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
     }
 
-    if (signal.aborted || this.activeRequestId !== requestId) {
+    if (signal.aborted || this.activeRequestId !== requestId || (isActive && !isActive())) {
       throw new Error('Generation stopped.');
     }
 
@@ -1306,7 +1454,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       resultPreview?: string,
       finalize = false
     ) => {
-      if (this.activeRequestId !== requestId) {
+      if (this.activeRequestId !== requestId || (isActive && !isActive())) {
         return;
       }
       this.emitToolUpdate(requestId, assistantUiMsg, {
@@ -1317,7 +1465,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         status,
         resultPreview,
         subagent: this.cloneSubagentState(subagentState, finalize)
-      });
+      }, isActive);
     };
 
     emitSubagentState('running');
@@ -1367,12 +1515,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             autoApproveEdits,
             childSignal,
             allowedTools,
-            (childPayload) => {
+            (childPayload, activeCheck) => {
+              if (activeCheck && !activeCheck()) {
+                return;
+              }
               this.upsertSubagentToolCall(subagentState, childPayload);
               if (subagentActive && !signal.aborted && this.activeRequestId === requestId) {
                 emitSubagentState('running');
               }
-            }
+            },
+            isActive
           );
         }
       });
@@ -1476,7 +1628,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
     }
 
-    const slashMatch = /^\/([a-zA-Z0-9_-]+)(?:\s+|$)/.exec(
+    const slashMatch = /^\/([a-zA-Z0-9_.:-]+)[ \t]*(?:\r?\n|$)/.exec(
       userDisplayText.trim()
     );
     if (slashMatch) {
@@ -1503,6 +1655,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.abortActiveRequest();
 
     const controller = new AbortController();
+    const runEpoch = this.sessionEpoch;
     this.activeAbortController = controller;
     this.activeRequestId = requestId;
     const isCurrentRun = () =>
@@ -1515,6 +1668,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       skillIds,
       userDisplayText
     );
+    if (!this.isCurrentRun(controller, runEpoch)) {
+      return;
+    }
+
     let effectiveUserContent = userContent;
     if (selectedSkills.length > 0) {
       const skillBlocks: string[] = [];
@@ -1522,11 +1679,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         try {
           const instructions = await loadSkillContent(skill.filePath);
           skillBlocks.push(
-            `<active_skill name="${skill.name}" scope="${skill.scope}" path="${skill.filePath}">\n${instructions}\n</active_skill>`
+            `<active_skill name="${escapeXmlAttribute(skill.name)}" scope="${escapeXmlAttribute(skill.scope)}" path="${escapeXmlAttribute(skill.filePath)}">\n${instructions}\n</active_skill>`
           );
         } catch {
           // Ignore unreadable skill file
         }
+      }
+      if (!this.isCurrentRun(controller, runEpoch)) {
+        return;
       }
       if (skillBlocks.length > 0) {
         effectiveUserContent = `Follow the instructions in the active skill(s) below for this request.\n\n${skillBlocks.join('\n\n')}\n\n${userContent}`;
@@ -1543,8 +1703,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.currentSessionWorkspace =
         vscode.workspace.workspaceFolders?.[0]?.name;
       this.currentSessionCreatedAt = Date.now();
+    } else if (
+      this.conversationHistory.length === 0 &&
+      !this.hasPersistedCurrentSession
+    ) {
+      this.currentSessionTitle = deriveSessionTitle(userDisplayText || userContent);
     }
     this.currentSessionModel = model;
+
+    this.reconcileDanglingToolCalls('Aborted by user');
 
     const userUiMsg: UiChatMessage = {
       role: 'user',
@@ -1573,7 +1740,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       await this.persistCurrentSession(false);
     }
 
-    if (!isCurrentRun()) {
+    if (!this.isCurrentRun(controller, runEpoch) || !isCurrentRun()) {
       return;
     }
 
@@ -1584,7 +1751,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       settings,
       agentMode,
       autoApproveEdits,
-      controller
+      controller,
+      runEpoch,
+      userUiMsg
     );
   }
 
@@ -1606,11 +1775,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.abortActiveRequest();
 
     const controller = new AbortController();
+    const runEpoch = this.sessionEpoch;
     this.activeAbortController = controller;
     this.activeRequestId = requestId;
 
     const settings = this.getSettings();
     this.currentSessionModel = model;
+    this.reconcileDanglingToolCalls('Aborted by user');
 
     const lastMsg = this.uiMessages[this.uiMessages.length - 1];
     let assistantUiMsg: UiChatMessage;
@@ -1644,7 +1815,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       settings,
       agentMode,
       autoApproveEdits,
-      controller
+      controller,
+      runEpoch
     );
   }
 
@@ -1655,10 +1827,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     settings: GatewaySettings,
     agentMode: boolean,
     autoApproveEdits: boolean,
-    controller: AbortController
+    controller: AbortController,
+    runEpoch: number,
+    userUiMsg?: UiChatMessage
   ): Promise<void> {
     const isCurrentRun = () =>
-      this.activeAbortController === controller &&
+      this.isCurrentRun(controller, runEpoch) &&
       this.activeRequestId === requestId;
 
     const apiKey = await this.getApiKey();
@@ -1683,7 +1857,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
 
     try {
-      if (controller.signal.aborted) {
+      if (controller.signal.aborted || !isCurrentRun()) {
         throw new Error('Generation stopped.');
       }
 
@@ -1746,7 +1920,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
               assistantUiMsg,
               settings,
               autoApproveEdits,
-              signal
+              signal,
+              isCurrentRun
             );
           }
           return this.executeSingleToolCall(
@@ -1755,7 +1930,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             assistantUiMsg,
             settings,
             autoApproveEdits,
-            signal
+            signal,
+            isCurrentRun
           );
         },
         onMessagesUpdated: async () => {
@@ -1783,15 +1959,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (!isCurrentRun()) {
         return;
       }
-      if (this.conversationHistory.at(-1)?.role === 'user') {
-        this.conversationHistory.pop();
-      }
       const aborted = controller.signal.aborted;
       const message = aborted
         ? 'Generation stopped.'
         : error instanceof Error
           ? error.message
           : String(error);
+
+      this.reconcileDanglingToolCalls(aborted ? 'Aborted by user' : message);
+
+      if (this.conversationHistory.at(-1)?.role === 'user') {
+        this.conversationHistory.pop();
+        if (userUiMsg) {
+          this.transientFailedMessages.add(userUiMsg);
+        }
+        this.transientFailedMessages.add(assistantUiMsg);
+      }
       assistantUiMsg.error = aborted ? 'Stopped by user.' : message;
       this.postMessage({
         type: 'streamError',
@@ -1803,10 +1986,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (isCurrentRun()) {
         this.clearPendingApprovals();
         await this.persistCurrentSession(true);
-      }
-      if (this.activeAbortController === controller) {
-        this.activeAbortController = undefined;
-        this.activeRequestId = undefined;
+        if (isCurrentRun()) {
+          this.activeAbortController = undefined;
+          this.activeRequestId = undefined;
+        }
       }
     }
   }

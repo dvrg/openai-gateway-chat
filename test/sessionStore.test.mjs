@@ -106,9 +106,188 @@ test('SessionStore persists, orders, updates, evicts, deletes, clears, and recov
     const afterClear = await freshStore.clearAll();
     assert.deepEqual(afterClear, []);
 
-    // Recover gracefully from malformed JSON
+    // Recover gracefully from malformed JSON and create a .corrupt.*.bak backup
     await fs.writeFile(filePath, '{corrupted json', 'utf8');
     assert.deepEqual(await freshStore.listSummaries(), []);
+
+    const nestedDir = path.dirname(filePath);
+    const filesAfterCorrupt = await fs.readdir(nestedDir);
+    const backupFiles = filesAfterCorrupt.filter((f) =>
+      /^chat-history\.json\.corrupt\.\d+\.bak$/.test(f)
+    );
+    assert.equal(backupFiles.length, 1);
+    assert.equal(
+      await fs.readFile(path.join(nestedDir, backupFiles[0]), 'utf8'),
+      '{corrupted json'
+    );
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('SessionStore stores compact index + per-session files, cleans up on eviction/delete/clear, and backs up non-array JSON', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-gw-history-split-'));
+  const nestedDir = path.join(tempDir, 'store');
+  const filePath = path.join(nestedDir, 'chat-history.json');
+  const sessionsDir = path.join(nestedDir, 'sessions');
+
+  try {
+    const store = new SessionStore(filePath, 2);
+
+    // ENOENT should not create any backup file
+    assert.deepEqual(await store.loadAll(), []);
+    await assert.rejects(fs.stat(nestedDir), { code: 'ENOENT' });
+
+    await store.upsertSession({
+      id: 's1',
+      title: 'Chat 1',
+      model: 'gpt-4o',
+      createdAt: 100,
+      updatedAt: 100,
+      uiMessages: [{ role: 'user', displayText: 'one' }],
+      apiMessages: [{ role: 'user', content: 'one' }]
+    });
+    await store.upsertSession({
+      id: 's2',
+      title: 'Chat 2',
+      model: 'gpt-4o',
+      createdAt: 200,
+      updatedAt: 200,
+      uiMessages: [{ role: 'user', displayText: 'two' }],
+      apiMessages: [{ role: 'user', content: 'two' }]
+    });
+
+    // Index is compact JSON without full message arrays
+    const rawIndex = await fs.readFile(filePath, 'utf8');
+    assert.equal(rawIndex.includes('\n'), false);
+    const parsedIndex = JSON.parse(rawIndex);
+    assert.equal(parsedIndex.length, 2);
+    assert.equal('uiMessages' in parsedIndex[0], false);
+    assert.equal('apiMessages' in parsedIndex[0], false);
+    assert.equal(parsedIndex[0].messageCount, 1);
+
+    // Individual session payloads exist under sessions/<id>.json
+    const s1Payload = JSON.parse(await fs.readFile(path.join(sessionsDir, 's1.json'), 'utf8'));
+    assert.equal(s1Payload.uiMessages[0].displayText, 'one');
+    await fs.stat(path.join(sessionsDir, 's2.json'));
+
+    // Evicting s1 deletes sessions/s1.json
+    await store.upsertSession({
+      id: 's3',
+      title: 'Chat 3',
+      model: 'gpt-4o',
+      createdAt: 300,
+      updatedAt: 300,
+      uiMessages: [{ role: 'user', displayText: 'three' }],
+      apiMessages: [{ role: 'user', content: 'three' }]
+    });
+    await assert.rejects(fs.stat(path.join(sessionsDir, 's1.json')), { code: 'ENOENT' });
+    await fs.stat(path.join(sessionsDir, 's2.json'));
+    await fs.stat(path.join(sessionsDir, 's3.json'));
+
+    // deleteSession removes sessions/s2.json
+    await store.deleteSession('s2');
+    await assert.rejects(fs.stat(path.join(sessionsDir, 's2.json')), { code: 'ENOENT' });
+    await fs.stat(path.join(sessionsDir, 's3.json'));
+
+    // clearAll removes remaining per-session files
+    await store.clearAll();
+    await assert.rejects(fs.stat(path.join(sessionsDir, 's3.json')), { code: 'ENOENT' });
+    assert.deepEqual(await fs.readdir(sessionsDir), []);
+
+    // Non-array JSON on disk is backed up before returning []
+    await fs.writeFile(filePath, '{"not":"an-array"}', 'utf8');
+    assert.deepEqual(await store.loadAll(), []);
+    const entriesAfterNonArray = await fs.readdir(nestedDir);
+    const nonArrayBak = entriesAfterNonArray.filter((f) =>
+      /^chat-history\.json\.corrupt\.\d+\.bak$/.test(f)
+    );
+    assert.equal(nonArrayBak.length, 1);
+    assert.equal(
+      await fs.readFile(path.join(nestedDir, nonArrayBak[0]), 'utf8'),
+      '{"not":"an-array"}'
+    );
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('SessionStore transparently reads and migrates legacy monolithic chat-history.json arrays', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-gw-history-legacy-'));
+  const filePath = path.join(tempDir, 'chat-history.json');
+  const sessionsDir = path.join(tempDir, 'sessions');
+
+  const legacySessions = [
+    {
+      id: 'legacy-1',
+      title: 'Legacy One',
+      model: 'gpt-4o',
+      createdAt: 100,
+      updatedAt: 100,
+      uiMessages: [{ role: 'user', displayText: 'legacy one' }],
+      apiMessages: [{ role: 'user', content: 'legacy one' }]
+    },
+    {
+      id: 'legacy-2',
+      title: 'Legacy Two',
+      model: 'claude',
+      createdAt: 200,
+      updatedAt: 200,
+      uiMessages: [{ role: 'user', displayText: 'legacy two' }],
+      apiMessages: [{ role: 'user', content: 'legacy two' }]
+    }
+  ];
+
+  try {
+    await fs.writeFile(filePath, JSON.stringify(legacySessions, null, 2), 'utf8');
+    const store = new SessionStore(filePath, 10);
+
+    // Transparent reads before migration
+    const summaries = await store.listSummaries();
+    assert.deepEqual(
+      summaries.map((s) => s.id),
+      ['legacy-2', 'legacy-1']
+    );
+    const loaded1 = await store.getSession('legacy-1');
+    assert.equal(loaded1?.uiMessages[0].displayText, 'legacy one');
+    const allBefore = await store.loadAll();
+    assert.equal(allBefore.length, 2);
+
+    // Writing a new session migrates surviving legacy sessions to per-session files
+    await store.upsertSession({
+      id: 'new-3',
+      title: 'New Three',
+      model: 'gpt-4o',
+      createdAt: 300,
+      updatedAt: 300,
+      uiMessages: [{ role: 'user', displayText: 'new three' }],
+      apiMessages: [{ role: 'user', content: 'new three' }]
+    });
+
+    const migratedLegacy1 = JSON.parse(
+      await fs.readFile(path.join(sessionsDir, 'legacy-1.json'), 'utf8')
+    );
+    assert.equal(migratedLegacy1.title, 'Legacy One');
+    const migratedLegacy2 = JSON.parse(
+      await fs.readFile(path.join(sessionsDir, 'legacy-2.json'), 'utf8')
+    );
+    assert.equal(migratedLegacy2.title, 'Legacy Two');
+
+    const indexAfter = JSON.parse(await fs.readFile(filePath, 'utf8'));
+    assert.deepEqual(
+      indexAfter.map((s) => s.id),
+      ['new-3', 'legacy-2', 'legacy-1']
+    );
+    assert.equal('uiMessages' in indexAfter[1], false);
+
+    // Deleting one migrated session keeps the others intact
+    await store.deleteSession('legacy-2');
+    await assert.rejects(fs.stat(path.join(sessionsDir, 'legacy-2.json')), { code: 'ENOENT' });
+    const allAfterDelete = await store.loadAll();
+    assert.deepEqual(
+      allAfterDelete.map((s) => s.id),
+      ['new-3', 'legacy-1']
+    );
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true });
   }

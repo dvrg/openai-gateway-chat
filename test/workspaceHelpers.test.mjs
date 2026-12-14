@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import {
   applyTextEdit,
@@ -10,6 +12,7 @@ import {
   normalizeMaxParallelSubagents,
   normalizeSubagentMaxSteps,
   resolvePathInsideRoots,
+  resolveRealPathInsideRoots,
   truncatePreviewCode
 } from '../dist/workspaceHelpers.mjs';
 
@@ -124,4 +127,145 @@ test('detectLanguageFromPath and truncatePreviewCode map extensions and truncate
   const byChars = truncatePreviewCode('12345\n67890\nabcde', 10, 11);
   assert.equal(byChars.text, '12345\n67890');
   assert.equal(byChars.truncatedLines, 1);
+});
+
+test('resolvePathInsideRoots handles POSIX root / without double-slash bug', () => {
+  if (process.platform === 'win32') {
+    return;
+  }
+  const absRes = resolvePathInsideRoots('/etc/hosts', ['/']);
+  assert.equal(absRes.absPath, '/etc/hosts');
+  assert.equal(absRes.relPath, 'etc/hosts');
+  assert.equal(absRes.rootPath, '/');
+
+  const rootRes = resolvePathInsideRoots('/', ['/']);
+  assert.equal(rootRes.absPath, '/');
+  assert.equal(rootRes.relPath, '.');
+  assert.equal(rootRes.rootPath, '/');
+
+  const relRes = resolvePathInsideRoots('tmp/test.txt', ['/']);
+  assert.equal(relRes.absPath, '/tmp/test.txt');
+  assert.equal(relRes.relPath, 'tmp/test.txt');
+  assert.equal(relRes.rootPath, '/');
+});
+
+test('resolvePathInsideRoots resolves multi-root relative paths and <rootBasename>/... prefixes', async () => {
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'ws-multi-root-'));
+  const rootA = path.join(base, 'frontend');
+  const rootB = path.join(base, 'backend');
+  try {
+    await fs.mkdir(path.join(rootA, 'src'), { recursive: true });
+    await fs.mkdir(path.join(rootB, 'src'), { recursive: true });
+    await fs.writeFile(path.join(rootA, 'shared.txt'), 'a');
+    await fs.writeFile(path.join(rootB, 'shared.txt'), 'b');
+    await fs.writeFile(path.join(rootB, 'server.ts'), 'export {};');
+
+    // Exists only in rootB -> resolves to rootB
+    const onlyB = resolvePathInsideRoots('server.ts', [rootA, rootB]);
+    assert.equal(onlyB.rootPath, rootB);
+    assert.equal(onlyB.absPath, path.join(rootB, 'server.ts'));
+    assert.equal(onlyB.relPath, 'server.ts');
+
+    // Exists in both -> prefers earlier rootA
+    const both = resolvePathInsideRoots('shared.txt', [rootA, rootB]);
+    assert.equal(both.rootPath, rootA);
+    assert.equal(both.absPath, path.join(rootA, 'shared.txt'));
+
+    // Explicit <rootBasename>/... matches rootB even for existing shared name or new files
+    const prefixedExisting = resolvePathInsideRoots('backend/shared.txt', [rootA, rootB]);
+    assert.equal(prefixedExisting.rootPath, rootB);
+    assert.equal(prefixedExisting.absPath, path.join(rootB, 'shared.txt'));
+    assert.equal(prefixedExisting.relPath, 'shared.txt');
+
+    const prefixedNew = resolvePathInsideRoots('backend/routes/auth.ts', [rootA, rootB]);
+    assert.equal(prefixedNew.rootPath, rootB);
+    assert.equal(prefixedNew.absPath, path.join(rootB, 'routes', 'auth.ts'));
+    assert.equal(prefixedNew.relPath, path.join('routes', 'auth.ts'));
+
+    // Bare root basename resolves to that root's '.'
+    const bareRootB = resolvePathInsideRoots('backend', [rootA, rootB]);
+    assert.equal(bareRootB.rootPath, rootB);
+    assert.equal(bareRootB.absPath, rootB);
+    assert.equal(bareRootB.relPath, '.');
+
+    // Traversal inside <rootBasename>/... is still rejected
+    assert.throws(
+      () => resolvePathInsideRoots('backend/../../outside.txt', [rootA, rootB]),
+      /escapes the workspace root/
+    );
+
+    // Non-existent relative path with no matching basename falls back to roots[0]
+    const fallback = resolvePathInsideRoots('new-in-primary.ts', [rootA, rootB]);
+    assert.equal(fallback.rootPath, rootA);
+    assert.equal(fallback.absPath, path.join(rootA, 'new-in-primary.ts'));
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
+test('resolveRealPathInsideRoots blocks symlink escapes and allows valid internal symlinks & new files', async () => {
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'ws-realpath-'));
+  const ws = path.join(base, 'workspace');
+  const ws2 = path.join(base, 'workspace-two');
+  const outside = path.join(base, 'outside');
+  try {
+    await fs.mkdir(path.join(ws, 'sub'), { recursive: true });
+    await fs.mkdir(ws2, { recursive: true });
+    await fs.mkdir(outside, { recursive: true });
+
+    await fs.writeFile(path.join(ws, 'sub', 'real.txt'), 'ok');
+    await fs.writeFile(path.join(ws2, 'two.txt'), 'ok2');
+    await fs.writeFile(path.join(outside, 'secret.txt'), 'secret');
+
+    // Valid internal symlink
+    await fs.symlink(path.join(ws, 'sub', 'real.txt'), path.join(ws, 'internal-link.txt'));
+    const internalOk = await resolveRealPathInsideRoots('internal-link.txt', [ws]);
+    assert.equal(internalOk.absPath, path.join(ws, 'internal-link.txt'));
+
+    // Valid new nested file inside existing directory
+    const newNested = await resolveRealPathInsideRoots('newdir/deep/file.ts', [ws]);
+    assert.equal(newNested.absPath, path.join(ws, 'newdir', 'deep', 'file.ts'));
+
+    // Symlink file pointing outside workspace
+    await fs.symlink(path.join(outside, 'secret.txt'), path.join(ws, 'leak.txt'));
+    await assert.rejects(
+      () => resolveRealPathInsideRoots('leak.txt', [ws]),
+      /outside the open workspace folder/
+    );
+
+    // Symlink directory pointing outside workspace for a non-existent new file
+    await fs.symlink(outside, path.join(ws, 'outside-dir'));
+    await assert.rejects(
+      () => resolveRealPathInsideRoots('outside-dir/new-sub/evil.txt', [ws]),
+      /outside the open workspace folder/
+    );
+
+    // Dangling symlink pointing outside workspace
+    await fs.symlink(path.join(outside, 'does-not-exist.txt'), path.join(ws, 'dangling-file'));
+    await assert.rejects(
+      () => resolveRealPathInsideRoots('dangling-file', [ws]),
+      /outside the open workspace folder/
+    );
+
+    await fs.symlink(path.join(outside, 'missing-dir'), path.join(ws, 'dangling-dir'));
+    await assert.rejects(
+      () => resolveRealPathInsideRoots('dangling-dir/child.txt', [ws]),
+      /outside the open workspace folder/
+    );
+
+    // Symlink loop
+    await fs.symlink(path.join(ws, 'loop-b'), path.join(ws, 'loop-a'));
+    await fs.symlink(path.join(ws, 'loop-a'), path.join(ws, 'loop-b'));
+    await assert.rejects(
+      () => resolveRealPathInsideRoots('loop-a', [ws]),
+      /symbolic links/
+    );
+
+    // Symlink from root1 to root2 stays inside canonical workspace roots
+    await fs.symlink(path.join(ws2, 'two.txt'), path.join(ws, 'cross-root-link.txt'));
+    const crossRoot = await resolveRealPathInsideRoots('cross-root-link.txt', [ws, ws2]);
+    assert.equal(crossRoot.absPath, path.join(ws, 'cross-root-link.txt'));
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
 });

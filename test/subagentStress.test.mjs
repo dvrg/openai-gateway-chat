@@ -547,6 +547,8 @@ test('stress 3: partial HTTP failures and step limits isolate cleanly, and uncau
 test('stress 4: mid-flight abort storm during live SSE streams settles all subagents and rolls back parent history', async () => {
   clearPrefixCache();
   let streamingResponses = 0;
+  let abortScheduled = false;
+  const controller = new AbortController();
 
   const mock = await startHttpServer((req, res) => {
     let body = '';
@@ -574,6 +576,10 @@ test('stress 4: mid-flight abort storm during live SSE streams settles all subag
 
       streamingResponses += 1;
       writeSseChunk(res, { choices: [{ delta: { content: 'chunk-1 ' } }] });
+      if (streamingResponses >= 3 && !abortScheduled) {
+        abortScheduled = true;
+        setTimeout(() => controller.abort(), 20);
+      }
       const timer = setInterval(() => {
         if (!res.writableEnded && !res.destroyed) {
           writeSseChunk(res, { choices: [{ delta: { content: 'chunk-n ' } }] });
@@ -583,7 +589,6 @@ test('stress 4: mid-flight abort storm during live SSE streams settles all subag
     });
   });
 
-  const controller = new AbortController();
   const messages = [
     { role: 'user', content: 'Initial turn' },
     { role: 'assistant', content: 'Initial reply' },
@@ -608,9 +613,6 @@ test('stress 4: mid-flight abort storm during live SSE streams settles all subag
           executeToolCall: async (tc, childSignal) => {
             inFlightSubagents += 1;
             try {
-              if (inFlightSubagents >= 3 && !controller.signal.aborted) {
-                setTimeout(() => controller.abort(), 20);
-              }
               await runAgentSession({
                 messages: [{ role: 'user', content: 'stream' }],
                 systemPrompt: '',
@@ -709,7 +711,14 @@ test('stress 5: 40 concurrent SessionStore writes with nested subagent payloads 
     assert.equal(loaded.uiMessages[1].toolCalls?.[0].subagent?.toolCalls.length, 10);
 
     const dirEntries = await fs.readdir(tempDir);
-    assert.deepEqual(dirEntries, ['chat-history.json']);
+    assert.deepEqual(dirEntries.sort(), ['chat-history.json', 'sessions']);
+
+    const sessionFiles = await fs.readdir(path.join(tempDir, 'sessions'));
+    assert.equal(sessionFiles.length, 5);
+    assert.equal(
+      sessionFiles.some((name) => name.includes('.tmp')),
+      false
+    );
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true });
   }

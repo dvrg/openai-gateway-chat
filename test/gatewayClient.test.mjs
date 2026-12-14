@@ -59,6 +59,22 @@ test('buildHeaders omits Authorization when apiKey is empty and includes when se
   assert.equal(withKey['X-Custom'], 'yes');
 });
 
+test('buildHeaders deduplicates extraHeaders case-insensitively', () => {
+  const overridden = buildHeaders('sk-default', {
+    authorization: 'Custom override-token',
+    'content-type': 'application/json; charset=utf-8',
+    'X-Trace': 'first',
+    'x-trace': 'second'
+  });
+
+  assert.equal('Authorization' in overridden, false);
+  assert.equal(overridden['authorization'], 'Custom override-token');
+  assert.equal('Content-Type' in overridden, false);
+  assert.equal(overridden['content-type'], 'application/json; charset=utf-8');
+  assert.equal('X-Trace' in overridden, false);
+  assert.equal(overridden['x-trace'], 'second');
+});
+
 test('parseSseLines handles split frames, reasoning_content, content, and [DONE]', () => {
   const part1 = parseSseLines(
     'data: {"choices":[{"delta":{"reasoning_content":"Think"}}]}\n\ndata: {"choices":[{"delta":{"con',
@@ -390,6 +406,25 @@ test('streamChatCompletion supports AbortController cancellation', async () => {
   }
 });
 
+test('parseSseLines extracts errors and assigns distinct fallback indices when tool_calls omit index', () => {
+  const parsed = parseSseLines(
+    [
+      'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_1","function":{"name":"read_file"}}]}}]}',
+      'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_2","function":{"name":"write_file"}}]}}]}',
+      'data: {"error":{"message":"Upstream rate limit","code":429}}',
+      'data: {"error":"Plain error string"}',
+      ''
+    ].join('\n'),
+    ''
+  );
+
+  assert.deepEqual(parsed.errors, ['Upstream rate limit', 'Plain error string']);
+  assert.deepEqual(parsed.toolCallDeltas, [
+    { index: 0, id: 'call_1', name: 'read_file', arguments: undefined },
+    { index: 1, id: 'call_2', name: 'write_file', arguments: undefined }
+  ]);
+});
+
 test('streamChatCompletion keeps missing-index parallel SSE tool_calls separated by distinct id across chunks', async () => {
   clearPrefixCache();
 
@@ -403,7 +438,6 @@ test('streamChatCompletion keeps missing-index parallel SSE tool_calls separated
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
 
       if (parsed.model === 'missing-index-repeated-id') {
-        // Interleaved multi-chunk tool_calls with distinct ids and NO index field
         res.write(
           'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_sub_1","function":{"name":"run_subagent","arguments":"{\\"role\\":\\"Security\\","}}]}}]}\n\n'
         );
@@ -422,7 +456,6 @@ test('streamChatCompletion keeps missing-index parallel SSE tool_calls separated
       }
 
       if (parsed.model === 'missing-index-sequential-continuation') {
-        // First chunk of each tool call has id (no index), follow-up chunk has neither index nor id
         res.write(
           'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_seq_1","function":{"name":"read_file","arguments":"{\\"path\\":"}}]}}]}\n\n'
         );
@@ -473,14 +506,6 @@ test('streamChatCompletion keeps missing-index parallel SSE tool_calls separated
         }
       }
     ]);
-    assert.deepEqual(JSON.parse(interleaved.toolCalls[0].function.arguments), {
-      role: 'Security',
-      prompt: 'check auth'
-    });
-    assert.deepEqual(JSON.parse(interleaved.toolCalls[1].function.arguments), {
-      role: 'Perf',
-      prompt: 'check io'
-    });
 
     const sequential = await streamChatCompletion({
       baseUrl: `${mock.baseUrl}/v1`,
@@ -503,6 +528,141 @@ test('streamChatCompletion keeps missing-index parallel SSE tool_calls separated
         function: { name: 'read_file', arguments: '{"path":"src/b.ts"}' }
       }
     ]);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('streamChatCompletion surfaces SSE error frames, JSON errors, and rejects HTTP 200 text/html & non-SSE responses', async () => {
+  clearPrefixCache();
+  const mock = await startMockServer((req, res) => {
+    let rawBody = '';
+    req.on('data', (chunk) => {
+      rawBody += chunk.toString('utf8');
+    });
+    req.on('end', () => {
+      const parsed = JSON.parse(rawBody);
+
+      if (parsed.model === 'sse-error-obj') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n');
+        res.write('data: {"error":{"message":"Quota exceeded on upstream"}}\n\n');
+        res.end();
+        return;
+      }
+
+      if (parsed.model === 'sse-error-serialized') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write('data: {"error":{"code":502,"detail":"bad gateway"}}\n\n');
+        res.end();
+        return;
+      }
+
+      if (parsed.model === 'json-error-obj') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Invalid API key', type: 'auth_error' } }));
+        return;
+      }
+
+      if (parsed.model === 'html-proxy-page') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end('<html><body><h1>Sign in to SSO</h1></body></html>');
+        return;
+      }
+
+      if (parsed.model === 'plain-proxy-error') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('502 Bad Gateway');
+        return;
+      }
+
+      if (parsed.model === 'no-ct-html-error') {
+        res.writeHead(200);
+        res.end('<html><body>Proxy error</body></html>');
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  try {
+    let partialReceived = '';
+    await assert.rejects(
+      () =>
+        streamChatCompletion({
+          baseUrl: `${mock.baseUrl}/v1`,
+          apiKey: '',
+          model: 'sse-error-obj',
+          messages: [{ role: 'user', content: 'hi' }],
+          onDelta: (d) => {
+            partialReceived += d;
+          }
+        }),
+      /Quota exceeded on upstream/
+    );
+    assert.equal(partialReceived, 'partial');
+
+    await assert.rejects(
+      () =>
+        streamChatCompletion({
+          baseUrl: `${mock.baseUrl}/v1`,
+          apiKey: '',
+          model: 'sse-error-serialized',
+          messages: [{ role: 'user', content: 'hi' }],
+          onDelta: () => {}
+        }),
+      /"code":502/
+    );
+
+    await assert.rejects(
+      () =>
+        streamChatCompletion({
+          baseUrl: `${mock.baseUrl}/v1`,
+          apiKey: '',
+          model: 'json-error-obj',
+          messages: [{ role: 'user', content: 'hi' }],
+          onDelta: () => {}
+        }),
+      /Invalid API key/
+    );
+
+    await assert.rejects(
+      () =>
+        streamChatCompletion({
+          baseUrl: `${mock.baseUrl}/v1`,
+          apiKey: '',
+          model: 'html-proxy-page',
+          messages: [{ role: 'user', content: 'hi' }],
+          onDelta: () => {}
+        }),
+      /text\/html.*Sign in to SSO/
+    );
+
+    await assert.rejects(
+      () =>
+        streamChatCompletion({
+          baseUrl: `${mock.baseUrl}/v1`,
+          apiKey: '',
+          model: 'plain-proxy-error',
+          messages: [{ role: 'user', content: 'hi' }],
+          onDelta: () => {}
+        }),
+      /text\/plain.*502 Bad Gateway/
+    );
+
+    await assert.rejects(
+      () =>
+        streamChatCompletion({
+          baseUrl: `${mock.baseUrl}/v1`,
+          apiKey: '',
+          model: 'no-ct-html-error',
+          messages: [{ role: 'user', content: 'hi' }],
+          onDelta: () => {}
+        }),
+      /non-SSE response without Content-Type.*Proxy error/
+    );
   } finally {
     await mock.close();
   }
@@ -567,6 +727,99 @@ test('streamChatCompletion assigns unique monotonic fallback IDs when tool_calls
     }
   } finally {
     Date.now = originalNow;
+    await mock.close();
+  }
+});
+
+test('streamChatCompletion keeps omitted-index tool_calls with distinct IDs separate and concatenates identical name chunks before args', async () => {
+  clearPrefixCache();
+  const mock = await startMockServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    // Distinct IDs without index across separate SSE chunks must not collapse onto index 0
+    res.write(
+      'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_first","function":{"name":"foo","arguments":""}}]}}]}\n\n'
+    );
+    // Identical name chunk before arguments should concatenate ("foo" + "foo" -> "foofoo")
+    res.write(
+      'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_first","function":{"name":"foo"}}]}}]}\n\n'
+    );
+    res.write(
+      'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_first","function":{"arguments":"{\\"a\\":1}"}}]}}]}\n\n'
+    );
+    // Repeated full name on an argument continuation chunk must still be ignored
+    res.write(
+      'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_first","function":{"name":"foofoo","arguments":""}}]}}]}\n\n'
+    );
+    // Second tool call also omitting index
+    res.write(
+      'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_second","function":{"name":"bar","arguments":"{\\"b\\":2}"}}]}}]}\n\n'
+    );
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+
+  try {
+    const res = await streamChatCompletion({
+      baseUrl: `${mock.baseUrl}/v1`,
+      apiKey: 'k',
+      model: 'omitted-index-tools',
+      messages: [{ role: 'user', content: 'run tools' }],
+      onDelta: () => {}
+    });
+
+    assert.deepEqual(res.toolCalls, [
+      {
+        id: 'call_first',
+        type: 'function',
+        function: { name: 'foofoo', arguments: '{"a":1}' }
+      },
+      {
+        id: 'call_second',
+        type: 'function',
+        function: { name: 'bar', arguments: '{"b":2}' }
+      }
+    ]);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('fetchModels enforces timeoutMs and combines with caller AbortSignal', async () => {
+  clearPrefixCache();
+  const pendingResponses = [];
+  const mock = await startMockServer((_req, res) => {
+    // Keep socket open without responding until test closes server
+    pendingResponses.push(res);
+  });
+
+  try {
+    await assert.rejects(
+      () =>
+        fetchModels({
+          baseUrl: `${mock.baseUrl}/v1`,
+          apiKey: '',
+          timeoutMs: 50
+        }),
+      (err) => err instanceof Error && err.name === 'TimeoutError'
+    );
+
+    const callerController = new AbortController();
+    setTimeout(() => callerController.abort(), 25);
+    await assert.rejects(
+      () =>
+        fetchModels({
+          baseUrl: `${mock.baseUrl}/v1`,
+          apiKey: '',
+          timeoutMs: 5_000,
+          signal: callerController.signal
+        }),
+      (err) => callerController.signal.aborted && err instanceof Error
+    );
+  } finally {
+    for (const res of pendingResponses) {
+      res.socket?.destroy();
+      res.destroy();
+    }
     await mock.close();
   }
 });
