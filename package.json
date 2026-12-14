@@ -2,7 +2,7 @@
   "name": "openai-gateway-chat",
   "displayName": "AI Gateway Chat (OpenAI-Compatible)",
   "description": "Private OpenAI-compatible AI gateway chat sidebar and code actions for Antigravity IDE / VS Code (CPAMP, CLIProxyAPI, Ollama, LiteLLM, vLLM, OpenRouter, etc.).",
-  "version": "0.9.0",
+  "version": "1.0.0",
   "publisher": "dvrg",
   "icon": "media/icon.png",
   "galleryBanner": {
@@ -175,6 +175,25 @@
             "type": "string"
           },
           "description": "Additional directories to scan for Agent Skills (subfolders containing SKILL.md). Supports ~ for home directory."
+        },
+        "aiGatewayChat.enableSubagents": {
+          "type": "boolean",
+          "default": true,
+          "description": "Allow Agent Mode to delegate subtasks to isolated subagents (run_subagent) in parallel within a session."
+        },
+        "aiGatewayChat.maxParallelSubagents": {
+          "type": "integer",
+          "default": 3,
+          "minimum": 1,
+          "maximum": 8,
+          "description": "Maximum number of read-only subagents (or read-only tool calls) that run concurrently in a single turn."
+        },
+        "aiGatewayChat.subagentMaxSteps": {
+          "type": "integer",
+          "default": 12,
+          "minimum": 1,
+          "maximum": 100,
+          "description": "Maximum autonomous tool-calling iterations per subagent."
         }
       }
     }

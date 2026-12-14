@@ -291,7 +291,7 @@ function validateStrictOpenAiHistory(messages) {
   return null;
 }
 
-test('#2: mid-tool-batch abort fills synthetic tool responses for remaining calls and allows follow-up turn', async () => {
+test('#2: mid-tool-batch abort rolls back incomplete tool turn cleanly and allows follow-up turn', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-gw-provider-2-'));
   const workspaceRoot = path.join(tmpDir, 'ws');
   const storageDir = path.join(tmpDir, 'storage');
@@ -449,17 +449,19 @@ test('#2: mid-tool-batch abort fills synthetic tool responses for remaining call
 
     assert.equal(capturedRequests.length, 2);
     const followUpMessages = capturedRequests[1].messages;
-    const assistantMsg = followUpMessages.find(
-      (m) => m.role === 'assistant' && Array.isArray(m.tool_calls)
+    assert.equal(validateStrictOpenAiHistory(followUpMessages), null);
+    assert.equal(
+      followUpMessages.some((m) => m.role === 'assistant' && Array.isArray(m.tool_calls)),
+      false
     );
-    assert.ok(assistantMsg);
-    const toolMsgs = followUpMessages.filter((m) => m.role === 'tool');
-    assert.deepEqual(
-      toolMsgs.map((m) => m.tool_call_id),
-      ['tc-1', 'tc-2', 'tc-3']
+    assert.equal(
+      followUpMessages.some((m) => m.role === 'tool'),
+      false
     );
-    const syntheticTc3 = JSON.parse(toolMsgs[2].content);
-    assert.deepEqual(syntheticTc3, { ok: false, error: 'Aborted by user' });
+    assert.equal(
+      followUpMessages.at(-1)?.content,
+      'Continue after abort'
+    );
   } finally {
     await server.close();
     await fs.rm(tmpDir, { recursive: true, force: true });

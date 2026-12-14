@@ -47,6 +47,15 @@ async function main() {
       target: 'node20',
       sourcemap: true,
       outfile: 'dist/skillLoader.mjs'
+    }),
+    esbuild.build({
+      entryPoints: ['src/agentRunner.ts'],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      sourcemap: true,
+      outfile: 'dist/agentRunner.mjs'
     })
   ]);
 }

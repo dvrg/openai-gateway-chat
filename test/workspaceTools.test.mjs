@@ -400,7 +400,7 @@ test('Issue #6: run_command kills entire process tree on timeout and handles mul
       { command: `${JSON.stringify(process.execPath)} -e ${JSON.stringify(treeScript)}` },
       provider,
       true,
-      0.25
+      1.5
     );
     const treeRes = await treePrepared.run();
     assert.equal(treeRes.output.ok, false);

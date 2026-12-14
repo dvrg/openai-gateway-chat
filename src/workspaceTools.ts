@@ -8,6 +8,7 @@ import {
   applyTextEdit,
   detectLanguageFromPath,
   guessFilenameFromLanguage,
+  isReadOnlyToolName,
   resolveRealPathInsideRoots,
   truncatePreviewCode
 } from './workspaceHelpers.js';
@@ -66,7 +67,7 @@ export class DiffPreviewProvider implements vscode.TextDocumentContentProvider {
   }
 }
 
-const BASE_AGENT_TOOLS: ToolDefinition[] = [
+const READ_ONLY_AGENT_TOOLS: ToolDefinition[] = [
   {
     type: 'function',
     function: {
@@ -159,7 +160,10 @@ const BASE_AGENT_TOOLS: ToolDefinition[] = [
         }
       }
     }
-  },
+  }
+];
+
+const WRITE_AGENT_TOOLS: ToolDefinition[] = [
   {
     type: 'function',
     function: {
@@ -254,10 +258,69 @@ const RUN_COMMAND_TOOL: ToolDefinition = {
   }
 };
 
-export function getAgentTools(enableRunCommand: boolean): ToolDefinition[] {
-  return enableRunCommand
-    ? [...BASE_AGENT_TOOLS, RUN_COMMAND_TOOL]
-    : [...BASE_AGENT_TOOLS];
+export const RUN_SUBAGENT_TOOL: ToolDefinition = {
+  type: 'function',
+  function: {
+    name: 'run_subagent',
+    description:
+      'Delegate a focused, self-contained subtask to an isolated subagent in this session. Emit multiple read-only run_subagent calls in the same turn to investigate or review different areas in parallel. Subagents do not see prior chat history, so include all needed file paths and requirements in prompt.',
+    parameters: {
+      type: 'object',
+      properties: {
+        role: {
+          type: 'string',
+          description:
+            'Distinct 2-5 word specialist role title (e.g. "Security Auditor", "Test Researcher", "API Tracer").'
+        },
+        prompt: {
+          type: 'string',
+          description:
+            'Self-contained task instructions, relevant file paths/context, and what concise output to return.'
+        },
+        mode: {
+          type: 'string',
+          enum: ['read-only', 'write'],
+          description:
+            'Tool access for the subagent: "read-only" (default, runs concurrently with other read-only subagents) or "write" (can edit files and runs sequentially).'
+        },
+        model: {
+          type: 'string',
+          description:
+            'Optional gateway model ID override for this subagent. Omit model to inherit the active parent model unless the user explicitly requested a different available gateway model.'
+        },
+        skill: {
+          type: 'string',
+          description:
+            'Optional discovered skill name (without leading "/") whose instructions should be loaded into the subagent.'
+        }
+      },
+      required: ['role', 'prompt']
+    }
+  }
+};
+
+export interface GetAgentToolsOptions {
+  readOnly?: boolean;
+  enableSubagents?: boolean;
+}
+
+export { isReadOnlyToolName };
+
+export function getAgentTools(
+  enableRunCommand: boolean,
+  options?: GetAgentToolsOptions
+): ToolDefinition[] {
+  if (options?.readOnly) {
+    return [...READ_ONLY_AGENT_TOOLS];
+  }
+  const tools = [...READ_ONLY_AGENT_TOOLS, ...WRITE_AGENT_TOOLS];
+  if (enableRunCommand) {
+    tools.push(RUN_COMMAND_TOOL);
+  }
+  if (options?.enableSubagents) {
+    tools.push(RUN_SUBAGENT_TOOL);
+  }
+  return tools;
 }
 
 export type ApprovalPolicy = 'none' | 'edit' | 'always';
@@ -325,8 +388,12 @@ export async function prepareToolExecution(
   args: Record<string, unknown>,
   diffProvider: DiffPreviewProvider,
   enableRunCommand: boolean,
-  commandTimeoutSeconds = DEFAULT_COMMAND_TIMEOUT_SECONDS
+  commandTimeoutSeconds = DEFAULT_COMMAND_TIMEOUT_SECONDS,
+  allowedToolNames?: ReadonlySet<string>
 ): Promise<PreparedToolCall> {
+  if (allowedToolNames && !allowedToolNames.has(name)) {
+    throw new Error(`Tool "${name}" is not permitted in this agent mode.`);
+  }
   const roots = getWorkspaceRoots();
   const argsPreview = formatArgsPreview(args);
   const jsonPreviewBlock = (label: string): ToolPreviewBlock[] => [
@@ -479,11 +546,14 @@ export async function prepareToolExecution(
         preview: jsonPreviewBlock(name),
         approvalPolicy: 'none',
         canPreviewDiff: false,
-        run: async () => {
+        run: async (signal) => {
           if (!roots.length) {
             throw new Error(
               `No workspace folder is open in ${vscode.env.appName || 'the IDE'}. Open a folder first.`
             );
+          }
+          if (signal?.aborted) {
+            throw new Error('Generation stopped.');
           }
           const regex = isRegex ? new RegExp(query, 'i') : null;
           const needle = query.toLowerCase();
@@ -495,6 +565,9 @@ export async function prepareToolExecution(
           const matches: Array<{ path: string; line: number; text: string }> = [];
 
           for (const uri of uris) {
+            if (signal?.aborted) {
+              throw new Error('Generation stopped.');
+            }
             if (matches.length >= maxResults) {
               break;
             }
@@ -507,6 +580,9 @@ export async function prepareToolExecution(
               text = await readTextFile(uri);
             } catch {
               continue;
+            }
+            if (signal?.aborted) {
+              throw new Error('Generation stopped.');
             }
             if (text.includes('\u0000')) {
               continue;

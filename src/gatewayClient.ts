@@ -484,6 +484,7 @@ export function parseSseLines(chunkText: string, buffer: string): ParsedSseResul
 interface ToolCallAccumulator {
   calls: Map<number, ToolCall>;
   idToIndex: Map<string, number>;
+  fallbackIds: Set<string>;
   nextIndex: number;
   lastIndex: number | undefined;
 }
@@ -492,6 +493,7 @@ function createToolCallAccumulator(): ToolCallAccumulator {
   return {
     calls: new Map<number, ToolCall>(),
     idToIndex: new Map<string, number>(),
+    fallbackIds: new Set<string>(),
     nextIndex: 0,
     lastIndex: undefined
   };
@@ -533,6 +535,13 @@ function resolveToolCallIndex(
   return fallback;
 }
 
+let fallbackToolCallSeq = 0;
+
+function nextFallbackToolCallId(slot: number): string {
+  fallbackToolCallSeq += 1;
+  return `call_${slot}_${Date.now()}_${fallbackToolCallSeq}`;
+}
+
 function mergeToolCallDeltas(
   acc: ToolCallAccumulator,
   deltas: InternalToolCallDelta[]
@@ -541,8 +550,9 @@ function mergeToolCallDeltas(
     const targetIndex = resolveToolCallIndex(acc, delta);
     let existing = acc.calls.get(targetIndex);
     if (!existing) {
+      const fallbackId = delta.id ? undefined : nextFallbackToolCallId(targetIndex);
       existing = {
-        id: delta.id || `call_${targetIndex}_${Date.now()}`,
+        id: delta.id || fallbackId!,
         type: 'function',
         function: {
           name: '',
@@ -550,10 +560,18 @@ function mergeToolCallDeltas(
         }
       };
       acc.calls.set(targetIndex, existing);
-    } else if (delta.id && !existing.id.startsWith('call_')) {
-      existing.id = delta.id;
-    } else if (delta.id && existing.id.startsWith(`call_${targetIndex}_`)) {
-      existing.id = delta.id;
+      if (fallbackId) {
+        acc.fallbackIds.add(fallbackId);
+      }
+    } else if (delta.id) {
+      if (
+        acc.fallbackIds.has(existing.id) ||
+        !existing.id.startsWith('call_') ||
+        existing.id.startsWith(`call_${targetIndex}_`)
+      ) {
+        acc.fallbackIds.delete(existing.id);
+        existing.id = delta.id;
+      }
     }
 
     if (delta.name) {

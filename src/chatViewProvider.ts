@@ -2,7 +2,8 @@ import * as crypto from 'node:crypto';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { fetchModels, streamChatCompletion } from './gatewayClient.js';
+import { fetchModels } from './gatewayClient.js';
+import { runAgentSession } from './agentRunner.js';
 import { deriveSessionTitle, SessionStore } from './sessionStore.js';
 import { discoverSkills, loadSkillContent } from './skillLoader.js';
 import type {
@@ -14,17 +15,22 @@ import type {
   QueuedActionPrompt,
   SkillInfo,
   SkillSummary,
+  SubagentMode,
   ToolCall,
   ToolExecutionStatus,
   ToolPreviewBlock,
   UiAttachmentMeta,
   UiChatMessage,
+  UiSubagentState,
+  UiSubagentToolCall,
   UiToolCall,
   WebviewToExtensionMessage
 } from './types.js';
 import {
   normalizeCommandTimeoutSeconds,
-  normalizeMaxAgentSteps
+  normalizeMaxAgentSteps,
+  normalizeMaxParallelSubagents,
+  normalizeSubagentMaxSteps
 } from './workspaceHelpers.js';
 import {
   createFileFromCodeInteractive,
@@ -35,6 +41,9 @@ import {
 
 const API_KEY_SECRET = 'aiGatewayChat.apiKey';
 const MAX_ATTACHMENT_CHARS = 32_000;
+const MAX_SUBAGENT_RESULT_CHARS = 24_000;
+const MAX_SUBAGENT_UI_SUMMARY_CHARS = 12_000;
+const MAX_SUBAGENT_UI_PROMPT_CHARS = 2_000;
 
 function escapeXmlAttribute(value: string): string {
   return value
@@ -72,10 +81,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private uiMessages: UiChatMessage[] = [];
   private conversationHistory: ChatMessage[] = [];
   private readonly transientFailedMessages = new WeakSet<UiChatMessage>();
+  private readonly allocatedUiToolCallIds = new WeakMap<UiChatMessage, Set<string>>();
   private readonly discoveredSkills = new Map<string, SkillInfo>();
   private readonly skillsByLowerName = new Map<string, SkillInfo>();
+  private refreshSkillsPromise?: Promise<void>;
 
   private readonly pendingApprovals = new Map<string, PendingApproval>();
+  private availableModelIds = new Set<string>();
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -124,40 +136,55 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   public async refreshSkills(): Promise<void> {
-    const config = vscode.workspace.getConfiguration('aiGatewayChat');
-    const rawExtra = config.get<unknown>('extraSkillPaths');
-    const extraPaths = Array.isArray(rawExtra)
-      ? rawExtra.filter((item): item is string => typeof item === 'string')
-      : [];
-    const workspaceRoots = (vscode.workspace.workspaceFolders ?? []).map(
-      (f) => f.uri.fsPath
-    );
-
-    const skills = await discoverSkills({
-      workspaceRoots,
-      homeDir: os.homedir(),
-      extraPaths
-    });
-
-    this.discoveredSkills.clear();
-    this.skillsByLowerName.clear();
-    for (const skill of skills) {
-      this.discoveredSkills.set(skill.id, skill);
-      const lower = skill.name.toLowerCase();
-      if (!this.skillsByLowerName.has(lower)) {
-        this.skillsByLowerName.set(lower, skill);
-      }
+    if (this.refreshSkillsPromise) {
+      return this.refreshSkillsPromise;
     }
 
-    const summaries: SkillSummary[] = skills.map((s) => ({
-      id: s.id,
-      name: s.name,
-      description: s.description,
-      scope: s.scope,
-      source: s.source
-    }));
+    const run = (async () => {
+      const config = vscode.workspace.getConfiguration('aiGatewayChat');
+      const rawExtra = config.get<unknown>('extraSkillPaths');
+      const extraPaths = Array.isArray(rawExtra)
+        ? rawExtra.filter((item): item is string => typeof item === 'string')
+        : [];
+      const workspaceRoots = (vscode.workspace.workspaceFolders ?? []).map(
+        (f) => f.uri.fsPath
+      );
 
-    this.postMessage({ type: 'skillsLoaded', skills: summaries });
+      const skills = await discoverSkills({
+        workspaceRoots,
+        homeDir: os.homedir(),
+        extraPaths
+      });
+
+      this.discoveredSkills.clear();
+      this.skillsByLowerName.clear();
+      for (const skill of skills) {
+        this.discoveredSkills.set(skill.id, skill);
+        const lower = skill.name.toLowerCase();
+        if (!this.skillsByLowerName.has(lower)) {
+          this.skillsByLowerName.set(lower, skill);
+        }
+      }
+
+      const summaries: SkillSummary[] = skills.map((s) => ({
+        id: s.id,
+        name: s.name,
+        description: s.description,
+        scope: s.scope,
+        source: s.source
+      }));
+
+      this.postMessage({ type: 'skillsLoaded', skills: summaries });
+    })();
+
+    this.refreshSkillsPromise = run;
+    try {
+      await run;
+    } finally {
+      if (this.refreshSkillsPromise === run) {
+        this.refreshSkillsPromise = undefined;
+      }
+    }
   }
 
   public async promptForApiKey(): Promise<void> {
@@ -259,7 +286,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       commandTimeoutSeconds: normalizeCommandTimeoutSeconds(
         config.get<number>('commandTimeoutSeconds', 120)
       ),
-      enableRunCommand: config.get<boolean>('enableRunCommand', true)
+      enableRunCommand: config.get<boolean>('enableRunCommand', true),
+      enableSubagents: config.get<boolean>('enableSubagents', true),
+      maxParallelSubagents: normalizeMaxParallelSubagents(
+        config.get<number>('maxParallelSubagents', 3)
+      ),
+      subagentMaxSteps: normalizeSubagentMaxSteps(
+        config.get<number>('subagentMaxSteps', 12)
+      )
     };
   }
 
@@ -286,7 +320,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         maxTokens: settings.maxTokens,
         maxAgentSteps: settings.maxAgentSteps,
         commandTimeoutSeconds: settings.commandTimeoutSeconds,
-        enableRunCommand: settings.enableRunCommand
+        enableRunCommand: settings.enableRunCommand,
+        enableSubagents: settings.enableSubagents,
+        maxParallelSubagents: settings.maxParallelSubagents,
+        subagentMaxSteps: settings.subagentMaxSteps
       },
       hasApiKey: apiKey.trim().length > 0
     });
@@ -301,11 +338,40 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     });
   }
 
+  private cloneSubagentState(
+    sub: UiSubagentState,
+    finalize: boolean
+  ): UiSubagentState {
+    return {
+      ...sub,
+      toolCalls: sub.toolCalls.map((tc) => {
+        const nextStatus =
+          finalize &&
+          (tc.status === 'running' || tc.status === 'awaiting_approval')
+            ? 'error'
+            : tc.status;
+        const keepApproval = !finalize && nextStatus === 'awaiting_approval';
+        return {
+          ...tc,
+          preview: finalize
+            ? undefined
+            : tc.preview
+              ? tc.preview.map((p) => ({ ...p }))
+              : undefined,
+          status: nextStatus,
+          approvalId: keepApproval ? tc.approvalId : undefined,
+          canPreviewDiff: keepApproval ? tc.canPreviewDiff : undefined
+        };
+      })
+    };
+  }
+
   private cloneUiMessages(
     finalize: boolean,
-    includeTransient = true
+    includeTransient = true,
+    sourceMessages: UiChatMessage[] = this.uiMessages
   ): UiChatMessage[] {
-    return this.uiMessages
+    return sourceMessages
       .filter((msg) => includeTransient || !this.transientFailedMessages.has(msg))
       .map((msg) => ({
         role: msg.role,
@@ -322,7 +388,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
                 finalize &&
                 (tc.status === 'running' || tc.status === 'awaiting_approval')
                   ? 'error'
-                  : tc.status
+                  : tc.status,
+              subagent: tc.subagent
+                ? this.cloneSubagentState(tc.subagent, finalize)
+                : undefined
             }))
           : undefined
       }));
@@ -457,6 +526,26 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             vscode.ConfigurationTarget.Global
           );
         }
+        if (
+          typeof message.maxParallelSubagents === 'number' &&
+          Number.isFinite(message.maxParallelSubagents)
+        ) {
+          await config.update(
+            'maxParallelSubagents',
+            normalizeMaxParallelSubagents(message.maxParallelSubagents),
+            vscode.ConfigurationTarget.Global
+          );
+        }
+        if (
+          typeof message.subagentMaxSteps === 'number' &&
+          Number.isFinite(message.subagentMaxSteps)
+        ) {
+          await config.update(
+            'subagentMaxSteps',
+            normalizeSubagentMaxSteps(message.subagentMaxSteps),
+            vscode.ConfigurationTarget.Global
+          );
+        }
 
         if (message.clearApiKey) {
           await this.context.secrets.delete(API_KEY_SECRET);
@@ -517,11 +606,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.currentSessionWorkspace = loaded.workspaceName;
         this.currentSessionCreatedAt = loaded.createdAt;
         this.hasPersistedCurrentSession = true;
-        this.uiMessages = loaded.uiMessages.map((m) => ({
-          ...m,
-          attachments: m.attachments ? [...m.attachments] : undefined,
-          toolCalls: m.toolCalls ? m.toolCalls.map((tc) => ({ ...tc })) : undefined
-        }));
+        this.uiMessages = this.cloneUiMessages(true, true, loaded.uiMessages);
         this.conversationHistory = [...loaded.apiMessages];
 
         this.postMessage({
@@ -602,7 +687,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
       case 'stopGeneration': {
         if (!message.requestId || message.requestId === this.activeRequestId) {
-          this.abortActiveRequest();
+          this.clearPendingApprovals();
+          this.activeAbortController?.abort();
         }
         break;
       }
@@ -719,6 +805,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
 
       if (!baseUrl) {
+        this.availableModelIds.clear();
         this.postMessage({
           type: 'modelsError',
           error: 'Set a Gateway Base URL in Settings first.'
@@ -735,11 +822,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (requestSeq !== this.modelsRequestSeq || controller.signal.aborted) {
         return;
       }
+      this.availableModelIds = new Set(models.map((m) => m.id));
       this.postMessage({ type: 'modelsLoaded', models, resolvedUrl });
     } catch (error) {
       if (requestSeq !== this.modelsRequestSeq || controller.signal.aborted) {
         return;
       }
+      this.availableModelIds.clear();
       this.postMessage({
         type: 'modelsError',
         error: error instanceof Error ? error.message : String(error)
@@ -760,8 +849,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private abortActiveRequest(): void {
     this.clearPendingApprovals();
-    if (this.activeAbortController) {
-      this.activeAbortController.abort();
+    const controller = this.activeAbortController;
+    this.activeAbortController = undefined;
+    this.activeRequestId = undefined;
+    if (controller) {
+      controller.abort();
     }
   }
 
@@ -808,7 +900,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private buildSystemPrompt(basePrompt: string, agentMode: boolean): string {
+  private buildSystemPrompt(
+    basePrompt: string,
+    agentMode: boolean,
+    enableSubagents: boolean
+  ): string {
     const trimmed = basePrompt.trim();
     if (!agentMode) {
       return trimmed;
@@ -819,16 +915,47 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       ? `Open workspace root(s): ${roots.join(', ')}.`
       : 'No workspace folder is currently open (mutating workspace tools will fail unless a folder is opened).';
 
-    const agentGuidance = [
+    const lines = [
       `You are running in Agent Mode inside ${vscode.env.appName || 'the IDE'} with workspace tools.`,
       workspaceNote,
       'Always use workspace-relative paths when calling tools.',
       'Inspect existing files with list_files, read_file, or search_files before modifying them.',
       'Use write_file to create new files (or overwrite whole files) and edit_file for targeted replacements.',
       'After creating or editing files, summarize what changed concisely.'
-    ].join('\n');
+    ];
 
+    if (enableSubagents) {
+      lines.push(
+        'You also have run_subagent to delegate self-contained subtasks to isolated specialist agents in this session.',
+        'For multi-area investigations, code reviews, or broad searches, emit multiple read-only run_subagent calls in the same turn so they run in parallel.',
+        'Use mode="write" only when a subagent genuinely needs to edit files (write subagents run sequentially).',
+        'Subagents do not see the parent chat history, so make each prompt self-contained; avoid spawning a subagent for a trivial single-file lookup.'
+      );
+    }
+
+    const agentGuidance = lines.join('\n');
     return trimmed ? `${trimmed}\n\n${agentGuidance}` : agentGuidance;
+  }
+
+  private buildSubagentSystemPrompt(role: string, mode: SubagentMode): string {
+    const roots = (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
+    const workspaceNote = roots.length
+      ? `Open workspace root(s): ${roots.join(', ')}.`
+      : 'No workspace folder is currently open.';
+
+    const modeInstruction =
+      mode === 'write'
+        ? 'You have workspace read and write tools. Inspect files before modifying them.'
+        : 'You are in read-only mode (inspection tools only). Do not propose edits directly to the user; report exact findings back to the parent agent.';
+
+    return [
+      `You are a focused specialist subagent acting as "${role}" inside ${vscode.env.appName || 'the IDE'}.`,
+      workspaceNote,
+      modeInstruction,
+      'Always use workspace-relative paths when calling tools.',
+      'Work autonomously without asking the user follow-up questions.',
+      'Return a concise, well-structured summary citing exact file paths and line numbers.'
+    ].join('\n');
   }
 
   private waitForUserApproval(
@@ -857,6 +984,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     });
   }
 
+  private allocateUiToolCallId(
+    assistantUiMsg: UiChatMessage,
+    preferredId: string
+  ): string {
+    let used = this.allocatedUiToolCallIds.get(assistantUiMsg);
+    if (!used) {
+      used = new Set((assistantUiMsg.toolCalls ?? []).map((item) => item.toolCallId));
+      this.allocatedUiToolCallIds.set(assistantUiMsg, used);
+    }
+    if (preferredId && !used.has(preferredId)) {
+      used.add(preferredId);
+      return preferredId;
+    }
+    const base = preferredId || 'tool';
+    const uniqueId = `${base}::${crypto.randomUUID()}`;
+    used.add(uniqueId);
+    return uniqueId;
+  }
+
   private upsertUiToolCall(
     assistantUiMsg: UiChatMessage,
     update: UiToolCall
@@ -874,6 +1020,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  private upsertSubagentToolCall(
+    subagentState: UiSubagentState,
+    update: UiSubagentToolCall
+  ): void {
+    const existing = subagentState.toolCalls.find(
+      (item) => item.toolCallId === update.toolCallId
+    );
+    if (existing) {
+      Object.assign(existing, update);
+      if (update.status !== 'awaiting_approval') {
+        delete existing.approvalId;
+        delete existing.canPreviewDiff;
+      }
+    } else {
+      subagentState.toolCalls.push(update);
+    }
+  }
+
   private emitToolUpdate(
     requestId: string,
     assistantUiMsg: UiChatMessage,
@@ -887,10 +1051,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       approvalId?: string;
       canPreviewDiff?: boolean;
       resultPreview?: string;
+      subagent?: UiSubagentState;
     },
     isActive?: () => boolean
   ): void {
-    if (isActive && !isActive()) {
+    if (this.activeRequestId !== requestId || (isActive && !isActive())) {
       return;
     }
     this.upsertUiToolCall(assistantUiMsg, {
@@ -900,7 +1065,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       argsPreview: payload.argsPreview,
       preview: payload.preview,
       status: payload.status,
-      resultPreview: payload.resultPreview
+      resultPreview: payload.resultPreview,
+      subagent: payload.subagent
     });
     this.postMessage({
       type: 'toolCallUpdate',
@@ -909,13 +1075,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     });
   }
 
-  private async executeSingleToolCall(
-    requestId: string,
+  private async executeWorkspaceToolCall(
     toolCall: ToolCall,
-    assistantUiMsg: UiChatMessage,
+    uiToolCallId: string,
     settings: GatewaySettings,
     autoApproveEdits: boolean,
     signal: AbortSignal,
+    allowedToolNames: ReadonlySet<string> | undefined,
+    onUpdate: (
+      payload: {
+        toolCallId: string;
+        name: string;
+        summary: string;
+        argsPreview: string;
+        preview?: ToolPreviewBlock[];
+        status: ToolExecutionStatus;
+        approvalId?: string;
+        canPreviewDiff?: boolean;
+        resultPreview?: string;
+      },
+      isActive?: () => boolean
+    ) => void,
     isActive?: () => boolean
   ): Promise<ChatMessage> {
     const toolName = toolCall.function.name;
@@ -931,8 +1111,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     } catch (error) {
       const message =
         error instanceof Error ? error.message : 'Invalid JSON arguments.';
-      this.emitToolUpdate(requestId, assistantUiMsg, {
-        toolCallId: toolCall.id,
+      onUpdate({
+        toolCallId: uiToolCallId,
         name: toolName,
         summary: `Invalid arguments for ${toolName}`,
         argsPreview: toolCall.function.arguments,
@@ -953,12 +1133,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         parsedArgs,
         this.diffProvider,
         settings.enableRunCommand,
-        settings.commandTimeoutSeconds
+        settings.commandTimeoutSeconds,
+        allowedToolNames
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.emitToolUpdate(requestId, assistantUiMsg, {
-        toolCallId: toolCall.id,
+      onUpdate({
+        toolCallId: uiToolCallId,
         name: toolName,
         summary: `${toolName} failed validation`,
         argsPreview: JSON.stringify(parsedArgs, null, 2),
@@ -972,14 +1153,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       };
     }
 
+    if (signal.aborted) {
+      throw new Error('Generation stopped.');
+    }
+
     const needsApproval =
       prepared.approvalPolicy === 'always' ||
       (prepared.approvalPolicy === 'edit' && !autoApproveEdits);
 
     if (needsApproval) {
       const approvalId = crypto.randomUUID();
-      this.emitToolUpdate(requestId, assistantUiMsg, {
-        toolCallId: toolCall.id,
+      onUpdate({
+        toolCallId: uiToolCallId,
         name: prepared.name,
         summary: prepared.summary,
         argsPreview: prepared.argsPreview,
@@ -996,8 +1181,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       );
 
       if (!approved) {
-        this.emitToolUpdate(requestId, assistantUiMsg, {
-          toolCallId: toolCall.id,
+        onUpdate({
+          toolCallId: uiToolCallId,
           name: prepared.name,
           summary: prepared.summary,
           argsPreview: prepared.argsPreview,
@@ -1005,6 +1190,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           status: 'rejected',
           resultPreview: signal.aborted ? 'Aborted' : 'Rejected by user'
         }, isActive);
+        if (signal.aborted) {
+          throw new Error('Generation stopped.');
+        }
         return {
           role: 'tool',
           tool_call_id: toolCall.id,
@@ -1013,8 +1201,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
     }
 
-    this.emitToolUpdate(requestId, assistantUiMsg, {
-      toolCallId: toolCall.id,
+    onUpdate({
+      toolCallId: uiToolCallId,
       name: prepared.name,
       summary: prepared.summary,
       argsPreview: prepared.argsPreview,
@@ -1025,8 +1213,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     try {
       const { output, resultPreview } = await prepared.run(signal);
       const status = output.ok === false ? 'error' : 'done';
-      this.emitToolUpdate(requestId, assistantUiMsg, {
-        toolCallId: toolCall.id,
+      onUpdate({
+        toolCallId: uiToolCallId,
         name: prepared.name,
         summary: prepared.summary,
         argsPreview: prepared.argsPreview,
@@ -1041,12 +1229,69 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.emitToolUpdate(requestId, assistantUiMsg, {
-        toolCallId: toolCall.id,
+      onUpdate({
+        toolCallId: uiToolCallId,
         name: prepared.name,
         summary: prepared.summary,
         argsPreview: prepared.argsPreview,
         preview: prepared.preview,
+        status: 'error',
+        resultPreview: signal.aborted ? 'Aborted' : message
+      }, isActive);
+      if (signal.aborted) {
+        throw error;
+      }
+      return {
+        role: 'tool',
+        tool_call_id: toolCall.id,
+        content: JSON.stringify({ ok: false, error: message })
+      };
+    }
+  }
+
+  private async executeSingleToolCall(
+    requestId: string,
+    toolCall: ToolCall,
+    assistantUiMsg: UiChatMessage,
+    settings: GatewaySettings,
+    autoApproveEdits: boolean,
+    signal: AbortSignal,
+    isActive?: () => boolean
+  ): Promise<ChatMessage> {
+    const uiToolCallId = this.allocateUiToolCallId(assistantUiMsg, toolCall.id);
+    return this.executeWorkspaceToolCall(
+      toolCall,
+      uiToolCallId,
+      settings,
+      autoApproveEdits,
+      signal,
+      undefined,
+      (payload, activeCheck) =>
+        this.emitToolUpdate(requestId, assistantUiMsg, payload, activeCheck),
+      isActive
+    );
+  }
+
+  private async executeSubagentToolCall(
+    requestId: string,
+    toolCall: ToolCall,
+    parentModel: string,
+    assistantUiMsg: UiChatMessage,
+    settings: GatewaySettings,
+    autoApproveEdits: boolean,
+    signal: AbortSignal,
+    isActive?: () => boolean
+  ): Promise<ChatMessage> {
+    const uiToolCallId = this.allocateUiToolCallId(assistantUiMsg, toolCall.id);
+
+    if (!settings.enableSubagents) {
+      const message =
+        'Subagents are disabled in settings (aiGatewayChat.enableSubagents).';
+      this.emitToolUpdate(requestId, assistantUiMsg, {
+        toolCallId: uiToolCallId,
+        name: 'run_subagent',
+        summary: 'Subagent disabled',
+        argsPreview: toolCall.function.arguments,
         status: 'error',
         resultPreview: message
       }, isActive);
@@ -1054,6 +1299,312 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         role: 'tool',
         tool_call_id: toolCall.id,
         content: JSON.stringify({ ok: false, error: message })
+      };
+    }
+
+    let parsedArgs: Record<string, unknown>;
+    try {
+      const raw = toolCall.function.arguments.trim();
+      const parsed = raw ? (JSON.parse(raw) as unknown) : {};
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('Tool arguments must be a JSON object.');
+      }
+      parsedArgs = parsed as Record<string, unknown>;
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : 'Invalid JSON arguments.';
+      this.emitToolUpdate(requestId, assistantUiMsg, {
+        toolCallId: uiToolCallId,
+        name: 'run_subagent',
+        summary: 'Invalid arguments for run_subagent',
+        argsPreview: toolCall.function.arguments,
+        status: 'error',
+        resultPreview: message
+      });
+      return {
+        role: 'tool',
+        tool_call_id: toolCall.id,
+        content: JSON.stringify({ ok: false, error: message })
+      };
+    }
+
+    const rawRole = typeof parsedArgs.role === 'string' ? parsedArgs.role.trim() : '';
+    const rawPrompt =
+      typeof parsedArgs.prompt === 'string' ? parsedArgs.prompt.trim() : '';
+    if (!rawRole || !rawPrompt) {
+      const message = 'run_subagent requires non-empty "role" and "prompt" strings.';
+      this.emitToolUpdate(requestId, assistantUiMsg, {
+        toolCallId: uiToolCallId,
+        name: 'run_subagent',
+        summary: rawRole || 'run_subagent failed validation',
+        argsPreview: JSON.stringify(parsedArgs, null, 2),
+        status: 'error',
+        resultPreview: message
+      });
+      return {
+        role: 'tool',
+        tool_call_id: toolCall.id,
+        content: JSON.stringify({ ok: false, error: message })
+      };
+    }
+
+    const rawMode = parsedArgs.mode;
+    if (
+      rawMode !== undefined &&
+      rawMode !== null &&
+      rawMode !== 'read-only' &&
+      rawMode !== 'write'
+    ) {
+      const message = 'run_subagent "mode" must be "read-only" or "write".';
+      this.emitToolUpdate(requestId, assistantUiMsg, {
+        toolCallId: uiToolCallId,
+        name: 'run_subagent',
+        summary: rawRole.slice(0, 80),
+        argsPreview: JSON.stringify(parsedArgs, null, 2),
+        status: 'error',
+        resultPreview: message
+      });
+      return {
+        role: 'tool',
+        tool_call_id: toolCall.id,
+        content: JSON.stringify({ ok: false, error: message })
+      };
+    }
+
+    const role = rawRole.slice(0, 80);
+    const mode: SubagentMode = rawMode === 'write' ? 'write' : 'read-only';
+    const requestedModel =
+      typeof parsedArgs.model === 'string' ? parsedArgs.model.trim() : '';
+    let subagentModel = requestedModel || parentModel;
+    let modelWarning: string | undefined;
+    if (
+      requestedModel &&
+      requestedModel !== parentModel &&
+      this.availableModelIds.size > 0 &&
+      !this.availableModelIds.has(requestedModel)
+    ) {
+      subagentModel = parentModel;
+      modelWarning = `Requested model "${requestedModel}" is not listed by the gateway; fell back to "${parentModel}".`;
+    }
+    const rawSkill =
+      typeof parsedArgs.skill === 'string' ? parsedArgs.skill.trim() : '';
+
+    let resolvedSkill: SkillInfo | undefined;
+    let skillWarning: string | undefined;
+    let effectivePrompt = rawPrompt;
+    if (rawSkill) {
+      const normalizedSkillName = rawSkill.replace(/^\/+/, '').toLowerCase();
+      if (this.discoveredSkills.size === 0) {
+        await this.refreshSkills();
+      }
+      if (signal.aborted) {
+        throw new Error('Generation stopped.');
+      }
+      resolvedSkill = this.skillsByLowerName.get(normalizedSkillName);
+      if (resolvedSkill) {
+        try {
+          const instructions = await loadSkillContent(resolvedSkill.filePath);
+          effectivePrompt = `Follow the instructions in the active skill below for this subtask.\n\n<active_skill name="${escapeXmlAttribute(resolvedSkill.name)}" scope="${escapeXmlAttribute(resolvedSkill.scope)}" path="${escapeXmlAttribute(resolvedSkill.filePath)}">\n${instructions}\n</active_skill>\n\n${rawPrompt}`;
+        } catch {
+          skillWarning = `Skill "${resolvedSkill.name}" could not be read.`;
+          resolvedSkill = undefined;
+        }
+      } else {
+        skillWarning = `Skill "${rawSkill}" was not found.`;
+      }
+    }
+
+    if (signal.aborted || this.activeRequestId !== requestId || (isActive && !isActive())) {
+      throw new Error('Generation stopped.');
+    }
+
+    const argsPreview = JSON.stringify(
+      {
+        role,
+        mode,
+        model: subagentModel,
+        ...(resolvedSkill ? { skill: resolvedSkill.name } : {}),
+        prompt:
+          rawPrompt.length > 600
+            ? `${rawPrompt.slice(0, 600)}\n... (${rawPrompt.length} chars)`
+            : rawPrompt
+      },
+      null,
+      2
+    );
+
+    const uiPrompt =
+      rawPrompt.length > MAX_SUBAGENT_UI_PROMPT_CHARS
+        ? `${rawPrompt.slice(0, MAX_SUBAGENT_UI_PROMPT_CHARS)}\n... (${rawPrompt.length} chars)`
+        : rawPrompt;
+
+    const subagentState: UiSubagentState = {
+      role,
+      mode,
+      model: subagentModel,
+      skill: resolvedSkill?.name,
+      prompt: uiPrompt,
+      currentStep: 0,
+      maxSteps: settings.subagentMaxSteps,
+      toolCalls: []
+    };
+
+    const emitSubagentState = (
+      status: ToolExecutionStatus,
+      resultPreview?: string,
+      finalize = false
+    ) => {
+      if (this.activeRequestId !== requestId || (isActive && !isActive())) {
+        return;
+      }
+      this.emitToolUpdate(requestId, assistantUiMsg, {
+        toolCallId: uiToolCallId,
+        name: 'run_subagent',
+        summary: role,
+        argsPreview,
+        status,
+        resultPreview,
+        subagent: this.cloneSubagentState(subagentState, finalize)
+      }, isActive);
+    };
+
+    emitSubagentState('running');
+
+    const subagentTools = getAgentTools(
+      mode === 'write' ? settings.enableRunCommand : false,
+      {
+        readOnly: mode === 'read-only',
+        enableSubagents: false
+      }
+    );
+    const allowedTools = new Set(subagentTools.map((t) => t.function.name));
+    const subagentMessages: ChatMessage[] = [
+      { role: 'user', content: effectivePrompt }
+    ];
+    const apiKey = await this.getApiKey();
+    let subagentActive = true;
+
+    try {
+      const res = await runAgentSession({
+        messages: subagentMessages,
+        systemPrompt: this.buildSubagentSystemPrompt(role, mode),
+        tools: subagentTools,
+        model: subagentModel,
+        baseUrl: settings.baseUrl,
+        apiKey,
+        temperature: settings.temperature,
+        maxTokens: settings.maxTokens,
+        extraHeaders: settings.extraHeaders,
+        maxSteps: settings.subagentMaxSteps,
+        maxConcurrency: Math.min(3, settings.maxParallelSubagents),
+        signal,
+        onStep: (step, maxSteps) => {
+          if (!subagentActive || signal.aborted || this.activeRequestId !== requestId) {
+            return;
+          }
+          subagentState.currentStep = step;
+          subagentState.maxSteps = maxSteps;
+          emitSubagentState('running');
+        },
+        executeToolCall: async (childTc, childSignal) => {
+          const childUiToolCallId = `${uiToolCallId}::${crypto.randomUUID()}`;
+          return this.executeWorkspaceToolCall(
+            childTc,
+            childUiToolCallId,
+            settings,
+            autoApproveEdits,
+            childSignal,
+            allowedTools,
+            (childPayload, activeCheck) => {
+              if (activeCheck && !activeCheck()) {
+                return;
+              }
+              this.upsertSubagentToolCall(subagentState, childPayload);
+              if (subagentActive && !signal.aborted && this.activeRequestId === requestId) {
+                emitSubagentState('running');
+              }
+            },
+            isActive
+          );
+        }
+      });
+
+      subagentActive = false;
+
+      let finalText = res.content.trim();
+      if (!finalText) {
+        for (let i = subagentMessages.length - 1; i >= 0; i -= 1) {
+          const msg = subagentMessages[i];
+          if (msg.role === 'assistant' && typeof msg.content === 'string' && msg.content.trim()) {
+            finalText = msg.content.trim();
+            break;
+          }
+        }
+      }
+      if (!finalText) {
+        const completedTools = subagentState.toolCalls
+          .map((tc) => `- ${tc.summary}${tc.resultPreview ? `: ${tc.resultPreview}` : ''}`)
+          .slice(0, 15);
+        finalText = completedTools.length
+          ? `Completed ${res.stepsRun} step(s) with no final prose summary. Tools run:\n${completedTools.join('\n')}`
+          : `Completed ${res.stepsRun} step(s) with no output.`;
+      }
+
+      const summary =
+        finalText.length > MAX_SUBAGENT_RESULT_CHARS
+          ? `${finalText.slice(0, MAX_SUBAGENT_RESULT_CHARS)}\n\n[Truncated after ${MAX_SUBAGENT_RESULT_CHARS} chars]`
+          : finalText;
+      subagentState.limitReached = res.limitReached;
+      subagentState.summaryText =
+        finalText.length > MAX_SUBAGENT_UI_SUMMARY_CHARS
+          ? `${finalText.slice(0, MAX_SUBAGENT_UI_SUMMARY_CHARS)}\n\n[Truncated]`
+          : finalText;
+
+      const toolCount = subagentState.toolCalls.length;
+      const resultPreview = `${res.stepsRun} step${res.stepsRun === 1 ? '' : 's'}, ${toolCount} tool${toolCount === 1 ? '' : 's'}${res.limitReached ? ' (step limit)' : ''}`;
+      emitSubagentState('done', resultPreview, false);
+
+      return {
+        role: 'tool',
+        tool_call_id: toolCall.id,
+        content: JSON.stringify({
+          ok: true,
+          role,
+          mode,
+          model: subagentModel,
+          ...(resolvedSkill ? { skill: resolvedSkill.name } : {}),
+          ...(skillWarning ? { skill_warning: skillWarning } : {}),
+          ...(modelWarning ? { model_warning: modelWarning } : {}),
+          steps_run: res.stepsRun,
+          limit_reached: res.limitReached,
+          tools_used: toolCount,
+          summary
+        })
+      };
+    } catch (error) {
+      subagentActive = false;
+      const aborted = signal.aborted;
+      const message = aborted
+        ? 'Aborted'
+        : error instanceof Error
+          ? error.message
+          : String(error);
+      if (!subagentState.summaryText) {
+        subagentState.summaryText = aborted ? 'Stopped by user.' : `Error: ${message}`;
+      }
+      emitSubagentState('error', message, true);
+      if (aborted) {
+        throw error;
+      }
+      return {
+        role: 'tool',
+        tool_call_id: toolCall.id,
+        content: JSON.stringify({
+          ok: false,
+          role,
+          ...(modelWarning ? { model_warning: modelWarning } : {}),
+          error: message
+        })
       };
     }
   }
@@ -1107,6 +1658,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const runEpoch = this.sessionEpoch;
     this.activeAbortController = controller;
     this.activeRequestId = requestId;
+    const isCurrentRun = () =>
+      this.activeAbortController === controller &&
+      this.activeRequestId === requestId;
 
     const settings = this.getSettings();
 
@@ -1137,6 +1691,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (skillBlocks.length > 0) {
         effectiveUserContent = `Follow the instructions in the active skill(s) below for this request.\n\n${skillBlocks.join('\n\n')}\n\n${userContent}`;
       }
+    }
+
+    if (!isCurrentRun()) {
+      return;
     }
 
     if (!this.currentSessionId) {
@@ -1178,8 +1736,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       content: effectiveUserContent
     });
 
-    await this.persistCurrentSession(false);
-    if (!this.isCurrentRun(controller, runEpoch)) {
+    if (!controller.signal.aborted) {
+      await this.persistCurrentSession(false);
+    }
+
+    if (!this.isCurrentRun(controller, runEpoch) || !isCurrentRun()) {
       return;
     }
 
@@ -1270,126 +1831,132 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     runEpoch: number,
     userUiMsg?: UiChatMessage
   ): Promise<void> {
+    const isCurrentRun = () =>
+      this.isCurrentRun(controller, runEpoch) &&
+      this.activeRequestId === requestId;
+
     const apiKey = await this.getApiKey();
-    if (!this.isCurrentRun(controller, runEpoch)) {
+    if (!isCurrentRun()) {
       return;
     }
 
-    const systemPrompt = this.buildSystemPrompt(settings.systemPrompt, agentMode);
+    const systemPrompt = this.buildSystemPrompt(
+      settings.systemPrompt,
+      agentMode,
+      settings.enableSubagents
+    );
     const maxSteps = agentMode ? settings.maxAgentSteps : 1;
-    const tools = agentMode ? getAgentTools(settings.enableRunCommand) : undefined;
+    const tools = agentMode
+      ? getAgentTools(settings.enableRunCommand, {
+          enableSubagents: settings.enableSubagents
+        })
+      : undefined;
 
-    this.postMessage({ type: 'streamStart', requestId, model });
+    if (!controller.signal.aborted) {
+      this.postMessage({ type: 'streamStart', requestId, model });
+    }
 
     try {
-      let step = 0;
-      while (maxSteps === 0 || step < maxSteps) {
-        step += 1;
-        if (controller.signal.aborted || !this.isCurrentRun(controller, runEpoch)) {
-          throw new Error('Generation stopped.');
-        }
+      if (controller.signal.aborted || !isCurrentRun()) {
+        throw new Error('Generation stopped.');
+      }
 
-        if (
-          step > 1 &&
-          assistantUiMsg.displayText &&
-          !assistantUiMsg.displayText.endsWith('\n\n')
-        ) {
-          assistantUiMsg.displayText += assistantUiMsg.displayText.endsWith('\n')
-            ? '\n'
-            : '\n\n';
-        }
-        this.postMessage({ type: 'agentStep', requestId, step, maxSteps });
-
-        const requestMessages: ChatMessage[] = [];
-        if (systemPrompt) {
-          requestMessages.push({ role: 'system', content: systemPrompt });
-        }
-        requestMessages.push(...this.conversationHistory);
-
-        const result = await streamChatCompletion({
-          baseUrl: settings.baseUrl,
-          apiKey,
-          model,
-          messages: requestMessages,
-          temperature: settings.temperature,
-          maxTokens: settings.maxTokens,
-          extraHeaders: settings.extraHeaders,
-          tools,
-          signal: controller.signal,
-          onReasoning: (delta) => {
-            if (!this.isCurrentRun(controller, runEpoch)) {
-              return;
-            }
-            assistantUiMsg.reasoning = (assistantUiMsg.reasoning ?? '') + delta;
-            this.postMessage({ type: 'streamReasoning', requestId, delta });
-          },
-          onDelta: (delta) => {
-            if (!this.isCurrentRun(controller, runEpoch)) {
-              return;
-            }
-            assistantUiMsg.displayText += delta;
-            this.postMessage({ type: 'streamDelta', requestId, delta });
+      const result = await runAgentSession({
+        messages: this.conversationHistory,
+        systemPrompt,
+        tools,
+        model,
+        baseUrl: settings.baseUrl,
+        apiKey,
+        temperature: settings.temperature,
+        maxTokens: settings.maxTokens,
+        extraHeaders: settings.extraHeaders,
+        maxSteps,
+        maxConcurrency: settings.maxParallelSubagents,
+        signal: controller.signal,
+        onStep: (step, totalSteps) => {
+          if (!isCurrentRun() || controller.signal.aborted) {
+            return;
           }
-        });
-
-        if (!this.isCurrentRun(controller, runEpoch)) {
-          return;
-        }
-
-        if (!agentMode || result.toolCalls.length === 0) {
-          this.conversationHistory.push({
-            role: 'assistant',
-            content: result.content
+          if (
+            step > 1 &&
+            assistantUiMsg.displayText &&
+            !assistantUiMsg.displayText.endsWith('\n\n')
+          ) {
+            assistantUiMsg.displayText += assistantUiMsg.displayText.endsWith('\n')
+              ? '\n'
+              : '\n\n';
+          }
+          this.postMessage({
+            type: 'agentStep',
+            requestId,
+            step,
+            maxSteps: totalSteps
           });
-          this.postMessage({ type: 'streamEnd', requestId });
-          return;
-        }
-
-        this.conversationHistory.push({
-          role: 'assistant',
-          content: result.content || null,
-          tool_calls: result.toolCalls
-        });
-
-        for (const toolCall of result.toolCalls) {
-          if (controller.signal.aborted || !this.isCurrentRun(controller, runEpoch)) {
+        },
+        onReasoning: (delta) => {
+          if (!isCurrentRun() || controller.signal.aborted) {
+            return;
+          }
+          assistantUiMsg.reasoning = (assistantUiMsg.reasoning ?? '') + delta;
+          this.postMessage({ type: 'streamReasoning', requestId, delta });
+        },
+        onDelta: (delta) => {
+          if (!isCurrentRun() || controller.signal.aborted) {
+            return;
+          }
+          assistantUiMsg.displayText += delta;
+          this.postMessage({ type: 'streamDelta', requestId, delta });
+        },
+        executeToolCall: async (toolCall, signal) => {
+          if (!isCurrentRun() || signal.aborted) {
             throw new Error('Generation stopped.');
           }
-          const toolMessage = await this.executeSingleToolCall(
+          if (toolCall.function.name === 'run_subagent') {
+            return this.executeSubagentToolCall(
+              requestId,
+              toolCall,
+              model,
+              assistantUiMsg,
+              settings,
+              autoApproveEdits,
+              signal,
+              isCurrentRun
+            );
+          }
+          return this.executeSingleToolCall(
             requestId,
             toolCall,
             assistantUiMsg,
             settings,
             autoApproveEdits,
-            controller.signal,
-            () => this.isCurrentRun(controller, runEpoch)
+            signal,
+            isCurrentRun
           );
-          if (!this.isCurrentRun(controller, runEpoch)) {
+        },
+        onMessagesUpdated: async () => {
+          if (!isCurrentRun() || controller.signal.aborted) {
             return;
           }
-          this.conversationHistory.push(toolMessage);
-          if (!controller.signal.aborted) {
-            await this.persistCurrentSession(false);
-            if (!this.isCurrentRun(controller, runEpoch)) {
-              return;
-            }
-          }
+          await this.persistCurrentSession(false);
         }
-      }
+      });
 
-      if (!this.isCurrentRun(controller, runEpoch)) {
+      if (!isCurrentRun()) {
         return;
       }
 
-      this.postMessage({
-        type: 'stepLimitReached',
-        requestId,
-        stepsRun: step,
-        maxSteps
-      });
+      if (result.limitReached) {
+        this.postMessage({
+          type: 'stepLimitReached',
+          requestId,
+          stepsRun: result.stepsRun,
+          maxSteps
+        });
+      }
       this.postMessage({ type: 'streamEnd', requestId });
     } catch (error) {
-      if (!this.isCurrentRun(controller, runEpoch)) {
+      if (!isCurrentRun()) {
         return;
       }
       const aborted = controller.signal.aborted;
@@ -1416,10 +1983,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         aborted
       });
     } finally {
-      if (this.isCurrentRun(controller, runEpoch)) {
+      if (isCurrentRun()) {
         this.clearPendingApprovals();
         await this.persistCurrentSession(true);
-        if (this.isCurrentRun(controller, runEpoch)) {
+        if (isCurrentRun()) {
           this.activeAbortController = undefined;
           this.activeRequestId = undefined;
         }
@@ -1558,6 +2125,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         <div class="settings-field">
           <label for="command-timeout-input">Cmd Timeout sec (0 = ∞)</label>
           <input id="command-timeout-input" type="number" min="0" max="3600" placeholder="120" />
+        </div>
+      </div>
+      <div class="settings-grid">
+        <div class="settings-field">
+          <label for="max-parallel-subagents-input">Max Parallel Agents (1-8)</label>
+          <input id="max-parallel-subagents-input" type="number" min="1" max="8" placeholder="3" />
+        </div>
+        <div class="settings-field">
+          <label for="subagent-max-steps-input">Subagent Max Steps</label>
+          <input id="subagent-max-steps-input" type="number" min="1" max="100" placeholder="12" />
         </div>
       </div>
       <div class="settings-buttons">

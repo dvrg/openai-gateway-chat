@@ -292,3 +292,78 @@ test('SessionStore transparently reads and migrates legacy monolithic chat-histo
     await fs.rm(tempDir, { recursive: true, force: true });
   }
 });
+
+test('SessionStore round-trips toolCalls with nested subagent state', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-gw-subagent-'));
+  const filePath = path.join(tempDir, 'chat-history.json');
+
+  try {
+    const store = new SessionStore(filePath, 10);
+    await store.upsertSession({
+      id: 'sub-1',
+      title: 'Parallel review',
+      model: 'gpt-4o',
+      createdAt: 1000,
+      updatedAt: 1000,
+      uiMessages: [
+        { role: 'user', displayText: 'Review repo' },
+        {
+          role: 'assistant',
+          model: 'gpt-4o',
+          displayText: 'Summary',
+          toolCalls: [
+            {
+              toolCallId: 'call_sub_1',
+              name: 'run_subagent',
+              summary: 'Security Auditor',
+              argsPreview: '{"role":"Security Auditor"}',
+              status: 'done',
+              resultPreview: '2 steps, 1 tool',
+              subagent: {
+                role: 'Security Auditor',
+                mode: 'read-only',
+                model: 'gpt-4o',
+                skill: 'security-audit',
+                prompt: 'Inspect auth',
+                currentStep: 2,
+                maxSteps: 12,
+                limitReached: false,
+                summaryText: 'No critical issues found.',
+                toolCalls: [
+                  {
+                    toolCallId: 'call_sub_1::c1',
+                    name: 'read_file',
+                    summary: 'Read src/auth.ts',
+                    argsPreview: '{"path":"src/auth.ts"}',
+                    status: 'done',
+                    resultPreview: 'src/auth.ts (40 lines)'
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      apiMessages: [
+        { role: 'user', content: 'Review repo' },
+        { role: 'assistant', content: 'Summary' }
+      ]
+    });
+
+    const rawPersisted = await fs.readFile(filePath, 'utf8');
+    assert.equal(rawPersisted.includes('\n'), false);
+
+    const freshStore = new SessionStore(filePath, 10);
+    const loaded = await freshStore.getSession('sub-1');
+    assert.ok(loaded);
+    const sub = loaded.uiMessages[1].toolCalls?.[0].subagent;
+    assert.equal(sub?.role, 'Security Auditor');
+    assert.equal(sub?.mode, 'read-only');
+    assert.equal(sub?.skill, 'security-audit');
+    assert.equal(sub?.toolCalls.length, 1);
+    assert.equal(sub?.toolCalls[0].toolCallId, 'call_sub_1::c1');
+    assert.equal(sub?.summaryText, 'No critical issues found.');
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});

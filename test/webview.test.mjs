@@ -88,6 +88,14 @@ function createDomEnvironment() {
       return this.childNodes[0] || null;
     }
 
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      return idx >= 0 && idx + 1 < this.parentNode.childNodes.length
+        ? this.parentNode.childNodes[idx + 1]
+        : null;
+    }
+
     get children() {
       return this.childNodes.filter((c) => c.nodeType === 1);
     }
@@ -119,6 +127,14 @@ function createDomEnvironment() {
       return child;
     }
 
+    replaceChild(newChild, oldChild) {
+      this.insertBefore(newChild, oldChild);
+      if (oldChild && oldChild.parentNode === this) {
+        this.removeChild(oldChild);
+      }
+      return oldChild;
+    }
+
     removeChild(child) {
       const idx = this.childNodes.indexOf(child);
       if (idx >= 0) {
@@ -126,6 +142,12 @@ function createDomEnvironment() {
         child.parentNode = null;
       }
       return child;
+    }
+
+    remove() {
+      if (this.parentNode) {
+        this.parentNode.removeChild(this);
+      }
     }
 
     contains(node) {

@@ -47,6 +47,9 @@ export interface GatewaySettings {
   maxAgentSteps: number;
   commandTimeoutSeconds: number;
   enableRunCommand: boolean;
+  enableSubagents: boolean;
+  maxParallelSubagents: number;
+  subagentMaxSteps: number;
 }
 
 export interface AttachedContext {
@@ -86,6 +89,33 @@ export interface ToolPreviewBlock {
   note?: string;
 }
 
+export type SubagentMode = 'read-only' | 'write';
+
+export interface UiSubagentToolCall {
+  toolCallId: string;
+  name: string;
+  summary: string;
+  argsPreview: string;
+  preview?: ToolPreviewBlock[];
+  status: ToolExecutionStatus;
+  approvalId?: string;
+  canPreviewDiff?: boolean;
+  resultPreview?: string;
+}
+
+export interface UiSubagentState {
+  role: string;
+  mode: SubagentMode;
+  model: string;
+  skill?: string;
+  prompt: string;
+  currentStep: number;
+  maxSteps: number;
+  limitReached?: boolean;
+  toolCalls: UiSubagentToolCall[];
+  summaryText?: string;
+}
+
 export interface UiToolCall {
   toolCallId: string;
   name: string;
@@ -94,6 +124,7 @@ export interface UiToolCall {
   preview?: ToolPreviewBlock[];
   status: ToolExecutionStatus;
   resultPreview?: string;
+  subagent?: UiSubagentState;
 }
 
 export type SkillScope = 'project' | 'global';
@@ -158,6 +189,8 @@ export type WebviewToExtensionMessage =
       clearApiKey?: boolean;
       maxAgentSteps?: number;
       commandTimeoutSeconds?: number;
+      maxParallelSubagents?: number;
+      subagentMaxSteps?: number;
     }
   | { type: 'refreshModels'; baseUrl?: string }
   | {
@@ -278,6 +311,7 @@ export type ExtensionToWebviewMessage =
       approvalId?: string;
       canPreviewDiff?: boolean;
       resultPreview?: string;
+      subagent?: UiSubagentState;
     }
   | {
       type: 'streamEnd';

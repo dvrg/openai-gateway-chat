@@ -425,6 +425,114 @@ test('parseSseLines extracts errors and assigns distinct fallback indices when t
   ]);
 });
 
+test('streamChatCompletion keeps missing-index parallel SSE tool_calls separated by distinct id across chunks', async () => {
+  clearPrefixCache();
+
+  const mock = await startMockServer((req, res) => {
+    let rawBody = '';
+    req.on('data', (chunk) => {
+      rawBody += chunk.toString('utf8');
+    });
+    req.on('end', () => {
+      const parsed = JSON.parse(rawBody);
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+
+      if (parsed.model === 'missing-index-repeated-id') {
+        res.write(
+          'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_sub_1","function":{"name":"run_subagent","arguments":"{\\"role\\":\\"Security\\","}}]}}]}\n\n'
+        );
+        res.write(
+          'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_sub_2","function":{"name":"run_subagent","arguments":"{\\"role\\":\\"Perf\\","}}]}}]}\n\n'
+        );
+        res.write(
+          'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_sub_1","function":{"arguments":"\\"prompt\\":\\"check auth\\"}"}}]}}]}\n\n'
+        );
+        res.write(
+          'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_sub_2","function":{"arguments":"\\"prompt\\":\\"check io\\"}"}}]}}]}\n\n'
+        );
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+
+      if (parsed.model === 'missing-index-sequential-continuation') {
+        res.write(
+          'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_seq_1","function":{"name":"read_file","arguments":"{\\"path\\":"}}]}}]}\n\n'
+        );
+        res.write(
+          'data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"\\"src/a.ts\\"}"}}]}}]}\n\n'
+        );
+        res.write(
+          'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_seq_2","function":{"name":"read_file","arguments":"{\\"path\\":"}}]}}]}\n\n'
+        );
+        res.write(
+          'data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"\\"src/b.ts\\"}"}}]}}]}\n\n'
+        );
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  try {
+    const interleaved = await streamChatCompletion({
+      baseUrl: `${mock.baseUrl}/v1`,
+      apiKey: 'k',
+      model: 'missing-index-repeated-id',
+      messages: [{ role: 'user', content: 'audit' }],
+      onDelta: () => {}
+    });
+
+    assert.equal(interleaved.toolCalls.length, 2);
+    assert.deepEqual(interleaved.toolCalls, [
+      {
+        id: 'call_sub_1',
+        type: 'function',
+        function: {
+          name: 'run_subagent',
+          arguments: '{"role":"Security","prompt":"check auth"}'
+        }
+      },
+      {
+        id: 'call_sub_2',
+        type: 'function',
+        function: {
+          name: 'run_subagent',
+          arguments: '{"role":"Perf","prompt":"check io"}'
+        }
+      }
+    ]);
+
+    const sequential = await streamChatCompletion({
+      baseUrl: `${mock.baseUrl}/v1`,
+      apiKey: 'k',
+      model: 'missing-index-sequential-continuation',
+      messages: [{ role: 'user', content: 'read both' }],
+      onDelta: () => {}
+    });
+
+    assert.equal(sequential.toolCalls.length, 2);
+    assert.deepEqual(sequential.toolCalls, [
+      {
+        id: 'call_seq_1',
+        type: 'function',
+        function: { name: 'read_file', arguments: '{"path":"src/a.ts"}' }
+      },
+      {
+        id: 'call_seq_2',
+        type: 'function',
+        function: { name: 'read_file', arguments: '{"path":"src/b.ts"}' }
+      }
+    ]);
+  } finally {
+    await mock.close();
+  }
+});
+
 test('streamChatCompletion surfaces SSE error frames, JSON errors, and rejects HTTP 200 text/html & non-SSE responses', async () => {
   clearPrefixCache();
   const mock = await startMockServer((req, res) => {
@@ -556,6 +664,69 @@ test('streamChatCompletion surfaces SSE error frames, JSON errors, and rejects H
       /non-SSE response without Content-Type.*Proxy error/
     );
   } finally {
+    await mock.close();
+  }
+});
+
+test('streamChatCompletion assigns unique monotonic fallback IDs when tool_calls omit id in the same millisecond', async () => {
+  clearPrefixCache();
+
+  const mock = await startMockServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: null,
+              tool_calls: [
+                {
+                  type: 'function',
+                  function: { name: 'list_files', arguments: '{}' }
+                }
+              ]
+            }
+          }
+        ]
+      })
+    );
+  });
+
+  const originalNow = Date.now;
+  Date.now = () => 1_700_000_000_000;
+
+  try {
+    const [r1, r2, r3] = await Promise.all([
+      streamChatCompletion({
+        baseUrl: `${mock.baseUrl}/v1`,
+        apiKey: '',
+        model: 'no-id-model',
+        messages: [{ role: 'user', content: '1' }],
+        onDelta: () => {}
+      }),
+      streamChatCompletion({
+        baseUrl: `${mock.baseUrl}/v1`,
+        apiKey: '',
+        model: 'no-id-model',
+        messages: [{ role: 'user', content: '2' }],
+        onDelta: () => {}
+      }),
+      streamChatCompletion({
+        baseUrl: `${mock.baseUrl}/v1`,
+        apiKey: '',
+        model: 'no-id-model',
+        messages: [{ role: 'user', content: '3' }],
+        onDelta: () => {}
+      })
+    ]);
+
+    const ids = [r1.toolCalls[0].id, r2.toolCalls[0].id, r3.toolCalls[0].id];
+    assert.equal(new Set(ids).size, 3);
+    for (const id of ids) {
+      assert.match(id, /^call_0_1700000000000_\d+$/);
+    }
+  } finally {
+    Date.now = originalNow;
     await mock.close();
   }
 });
